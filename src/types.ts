@@ -1,6 +1,7 @@
 // Core Types
 import type { RawBuilder } from 'kysely'
 import type { SQLiteColumn, Table } from './orm'
+import type { Condition } from './operators'
 
 export type ColumnDataType = 'TEXT' | 'INTEGER' | 'REAL' | 'BLOB' | 'BOOLEAN' | 'NUMERIC'
 export type Mode = 'default' | 'timestamp' | 'timestamp_ms' | 'json' | 'boolean' | 'bigint'
@@ -127,6 +128,6 @@ export interface RelationConfig {
     optional?: boolean
     /** Alias for the relation (e.g. for self-referential disambiguation) */
     alias?: string
-    /** Predefined filter for many relations: (alias) => Condition. Receives the joined table alias. */
-    where?: (alias: string) => unknown
+    /** Predefined filter on the related table: (alias) => Condition. Receives the joined table alias. */
+    where?: (alias: string) => Condition
 }

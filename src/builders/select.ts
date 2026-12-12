@@ -1,6 +1,6 @@
 import { Expression, Kysely, sql, SqlBool } from 'kysely'
 import { and, Condition } from '../operators'
-import { AnySQLiteColumn, AnyTable, InferSelectModel } from '../types'
+import { AnySQLiteColumn, AnyTable, InferSelectModel, RelationConfig } from '../types'
 import { deserializeValue } from '../serialization'
 
 /** Map DB column names to TypeScript property names for a table */
@@ -21,32 +21,41 @@ function normalizeRowKey(key: string): string {
     return k
 }
 
+/**
+ * Column keys picked by a `columns` selection (Drizzle semantics): an array or `{ k: true }` keeps only those keys;
+ * an object of only `false` values drops those keys; no selection keeps all.
+ */
+export function selectedColumnKeys(table: AnyTable, columns: string[] | Record<string, boolean | undefined> | undefined): string[] {
+    const all = Object.keys(table._.columns)
+    if (!columns) return all
+    if (Array.isArray(columns)) return all.filter((k) => columns.includes(k))
+    const included = Object.entries(columns).filter(([, v]) => v).map(([k]) => k)
+    return included.length > 0
+        ? all.filter((k) => included.includes(k))
+        : all.filter((k) => columns[k] !== false)
+}
+
+/** Primary-key column keys; included in every relation selection for row deduplication. */
+export function primaryKeyColumnKeys(table: AnyTable): string[] {
+    const pkConstraint = table._.extra.find((e) => e.kind === 'primaryKey')
+    return Object.entries(table._.columns)
+        .filter(([, c]) => (pkConstraint ? pkConstraint.columns.includes(c) : c.options.primaryKey))
+        .map(([k]) => k)
+}
+
 /** Resolve which columns to select for a relation. Always includes primary keys for deduplication. */
 function resolveRelationColumns(table: AnyTable, include: NestedInclude): AnySQLiteColumn[] {
-    const allEntries = Object.entries(table._.columns)
-    if (include === true || typeof include !== 'object') {
-        return allEntries.map(([, col]) => col)
-    }
-    const cols = include.columns
-    if (!cols) {
-        return allEntries.map(([, col]) => col)
-    }
-    const names: string[] = Array.isArray(cols)
-        ? cols
-        : Object.entries(cols)
-              .filter(([, v]) => v)
-              .map(([k]) => k)
-    const pkNames = allEntries
-        .filter(([, c]) => c.options.primaryKey)
-        .map(([k]) => k)
-    const combined = new Set([...names, ...pkNames])
-    return allEntries
-        .filter(([tsName]) => combined.has(tsName))
+    const keys = new Set([
+        ...selectedColumnKeys(table, typeof include === 'object' ? include.columns : undefined),
+        ...primaryKeyColumnKeys(table),
+    ])
+    return Object.entries(table._.columns)
+        .filter(([key]) => keys.has(key))
         .map(([, col]) => col)
 }
 
 type NestedInclude = boolean | {
-    columns?: string[] | Record<string, boolean>
+    columns?: string[] | Record<string, boolean | undefined>
     with?: Record<string, NestedInclude>
     /** Predefined filter applied to the joined relation (receives the joined alias). */
     where?: (alias: string) => Condition
@@ -79,8 +88,17 @@ export class SelectQueryBuilder<
     private _hasLimit = false
     private _hasOffset = false
     private _rootAlias = ''
+    /** Joins/extras are added to `_builder` once; count(), toSQL() and execute() may all trigger it. */
+    private _applied = false
+    private _extras?: (rootAlias: string) => Record<string, Expression<unknown>>
 
-    constructor(private readonly kysely: Kysely<any>, table: TTable, columns?: TSelectedColumns) {
+    constructor(
+        private readonly kysely: Kysely<any>,
+        table: TTable,
+        columns?: TSelectedColumns,
+        /** Relations of a table, from the ORM instance (`{ relations }`) or, deprecated, attached by defineRelations(). */
+        private readonly relationsOf: (table: AnyTable) => Record<string, RelationConfig> = (t) => t._.relations
+    ) {
         this._table = table
         this._columns = columns
 
@@ -168,8 +186,15 @@ export class SelectQueryBuilder<
         return this
     }
 
+    /** @deprecated Use `orm.query.<table>.findMany({ with })`, which also types the loaded relations. */
     include(relations: IncludeRelations<TTable>): this {
         this._includeRelations = { ...this._includeRelations, ...relations }
+        return this
+    }
+
+    /** @internal Computed columns for orm.query `extras`; receives the alias the root table is selected as. */
+    extras(build: (rootAlias: string) => Record<string, Expression<unknown>>): this {
+        this._extras = build
         return this
     }
 
@@ -181,7 +206,7 @@ export class SelectQueryBuilder<
         if (depth > 10) return false
         for (const [relName, include] of Object.entries(relations)) {
             if (!include) continue
-            const rel = table._.relations[relName]
+            const rel = this.relationsOf(table)[relName]
             if (!rel) continue
             if (rel.foreignTable === table) return true
             if (typeof include === 'object' && include.with) {
@@ -193,6 +218,8 @@ export class SelectQueryBuilder<
     }
 
     private applyIncludes(): void {
+        if (this._applied) return
+        this._applied = true
         const hasIncludes = Object.values(this._includeRelations).some((i) => i)
         const baseTableName = this._table._.name
         const needsSubquery =
@@ -240,7 +267,7 @@ export class SelectQueryBuilder<
             for (const [relationName, include] of Object.entries(relations)) {
                 if (!include) continue
 
-                const relation = parentTable._.relations[relationName]
+                const relation = this.relationsOf(parentTable)[relationName]
                 if (!relation) {
                     console.warn(
                         `[Tauri-ORM] Relation "${relationName}" not found on table "${parentTable._.name}". Skipping.`
@@ -250,100 +277,39 @@ export class SelectQueryBuilder<
 
                 const foreignTable = relation.foreignTable
                 const foreignAlias = `${parentAlias}_${relationName}`
-
-                const selectedCols = resolveRelationColumns(foreignTable, include)
-                const aliasedCols = selectedCols.map(
+                const aliasedCols = resolveRelationColumns(foreignTable, include).map(
                     (col) => `${foreignAlias}.${col._.name} as "${foreignAlias}.${col._.name}"`
                 )
+                const ref = (alias: string, col: AnySQLiteColumn) => sql.ref(`${alias}.${col._.name}`)
+                const equalities = (pairs: [Expression<unknown>, Expression<unknown>][]) =>
+                    sql<SqlBool>`${sql.join(pairs.map(([a, b]) => sql`${a} = ${b}`), sql` AND `)}`
+                // Predefined relation filter and per-query `where` both go into the join to the foreign table
+                const filters = [
+                    relation.where?.(foreignAlias),
+                    typeof include === 'object' ? include.where?.(foreignAlias) : undefined,
+                ].filter((c): c is Condition => c !== undefined)
 
-                if (relation.type === 'one' && relation.fields && relation.references) {
-                    const parentRef = (alias: string, colName: string) =>
-                        alias === '_base'
-                            ? sql.ref(`_base.${colName}`)
-                            : sql.ref(`${alias}.${colName}`)
-                    let onCondition: Expression<SqlBool> = sql<SqlBool>`${sql.join(
-                        relation.fields.map((field, i) =>
-                            sql`${parentRef(parentAlias, field._.name)} = ${sql.ref(`${foreignAlias}.${relation.references![i]._.name}`)}`
-                        ),
-                        sql` AND `
-                    )}`
-                    if (typeof include === 'object' && include.where) {
-                        onCondition = and(onCondition, include.where(foreignAlias) as Condition)
-                    }
-                    this._builder = this._builder
-                        .leftJoin(
-                            `${foreignTable._.name} as ${foreignAlias}`,
-                            (join: any) => join.on(onCondition)
-                        )
-                        .select(aliasedCols as any)
-                } else if (relation.type === 'many') {
+                if (relation.junctionTable && relation.fromJunction && relation.toJunction) {
                     // Many-to-many via through(): parent -> junction -> foreign
-                    if (relation.junctionTable && relation.fromJunction && relation.toJunction) {
-                        const junctionTable = relation.junctionTable
-                        const junctionAlias = `${foreignAlias}_jn`
-                        const fromJ = relation.fromJunction
-                        const toJ = relation.toJunction
-                        const parentRef = (alias: string, colName: string) =>
-                            alias === '_base'
-                                ? sql.ref(`_base.${colName}`)
-                                : sql.ref(`${alias}.${colName}`)
-                        const join1 = sql<SqlBool>`${parentRef(parentAlias, fromJ.column._.name)} = ${sql.ref(`${junctionAlias}.${fromJ.junctionColumn._.name}`)}`
-                        let join2: Expression<SqlBool> = sql<SqlBool>`${sql.ref(`${junctionAlias}.${toJ.junctionColumn._.name}`)} = ${sql.ref(`${foreignAlias}.${toJ.column._.name}`)}`
-                        if (relation.where) {
-                            join2 = and(join2, relation.where(foreignAlias) as Condition)
-                        }
-                        if (typeof include === 'object' && include.where) {
-                            join2 = and(join2, include.where(foreignAlias) as Condition)
-                        }
-                        this._builder = this._builder
-                            .leftJoin(
-                                `${junctionTable._.name} as ${junctionAlias}`,
-                                (join: any) => join.on(join1)
-                            )
-                            .leftJoin(
-                                `${foreignTable._.name} as ${foreignAlias}`,
-                                (join: any) => join.on(join2)
-                            )
-                            .select(aliasedCols as any)
-                    } else {
-                        // v2: explicit fields/references, or v1: infer from reverse one relation
-                        let fields: AnySQLiteColumn[] | undefined = relation.fields
-                        let references: AnySQLiteColumn[] | undefined = relation.references
-                        if (!fields || !references) {
-                            const refRelation = Object.entries(foreignTable._.relations).find(
-                                ([, r]) => r.foreignTable === parentTable
-                            )
-                            if (refRelation && refRelation[1].fields && refRelation[1].references) {
-                                const [, relationConfig] = refRelation
-                                fields = relationConfig.fields
-                                references = relationConfig.references
-                            }
-                        }
-                        if (fields && references) {
-                            const parentRef = (alias: string, colName: string) =>
-                                alias === '_base'
-                                    ? sql.ref(`_base.${colName}`)
-                                    : sql.ref(`${alias}.${colName}`)
-                            let onCondition: Expression<SqlBool> = sql<SqlBool>`${sql.join(
-                                fields.map((field, i) =>
-                                    sql`${sql.ref(`${foreignAlias}.${field._.name}`)} = ${parentRef(parentAlias, references![i]._.name)}`
-                                ),
-                                sql` AND `
-                            )}`
-                            if (relation.where) {
-                                onCondition = and(onCondition, relation.where(foreignAlias) as Condition)
-                            }
-                            if (typeof include === 'object' && include.where) {
-                                onCondition = and(onCondition, include.where(foreignAlias) as Condition)
-                            }
-                            this._builder = this._builder
-                                .leftJoin(
-                                    `${foreignTable._.name} as ${foreignAlias}`,
-                                    (join: any) => join.on(onCondition)
-                                )
-                                .select(aliasedCols as any)
-                        }
-                    }
+                    const junctionAlias = `${foreignAlias}_jn`
+                    const { fromJunction: fromJ, toJunction: toJ } = relation
+                    const toJunction = equalities([[ref(parentAlias, fromJ.column), ref(junctionAlias, fromJ.junctionColumn)]])
+                    const toForeign = and(equalities([[ref(junctionAlias, toJ.junctionColumn), ref(foreignAlias, toJ.column)]]), ...filters)
+                    this._builder = this._builder
+                        .leftJoin(`${relation.junctionTable._.name} as ${junctionAlias}`, (join: any) => join.on(toJunction))
+                        .leftJoin(`${foreignTable._.name} as ${foreignAlias}`, (join: any) => join.on(toForeign))
+                        .select(aliasedCols as any)
+                } else if (relation.fields && relation.references) {
+                    const { fields, references } = relation
+                    // one: parent.fields = foreign.references; many: foreign.fields = parent.references
+                    const pairs = fields.map((field, i): [Expression<unknown>, Expression<unknown>] =>
+                        relation.type === 'one'
+                            ? [ref(parentAlias, field), ref(foreignAlias, references[i])]
+                            : [ref(foreignAlias, field), ref(parentAlias, references[i])]
+                    )
+                    this._builder = this._builder
+                        .leftJoin(`${foreignTable._.name} as ${foreignAlias}`, (join: any) => join.on(and(equalities(pairs), ...filters)))
+                        .select(aliasedCols as any)
                 }
 
                 if (typeof include === 'object' && include.with) {
@@ -355,6 +321,12 @@ export class SelectQueryBuilder<
         const rootAlias = needsSubquery ? '_base' : baseTableName
         this._rootAlias = rootAlias
         processRelations(this._table, rootAlias, this._includeRelations as any, 0)
+
+        if (this._extras) {
+            for (const [key, expr] of Object.entries(this._extras(rootAlias))) {
+                this._builder = this._builder.select(sql`${expr}`.as(`${baseTableName}.${key}`))
+            }
+        }
     }
 
     async execute(): Promise<InferSelectModel<TTable>[]> {
@@ -389,9 +361,7 @@ export class SelectQueryBuilder<
     private processRelationResults(rawResults: any[]): any[] {
         if (!rawResults.length) return []
 
-        const mainTablePks = Object.values(this._table._.columns)
-            .filter((c) => c.options.primaryKey)
-            .map((c) => c._.name)
+        const mainTablePks = primaryKeyColumnKeys(this._table).map((key) => this._table._.columns[key]._.name)
 
         if (mainTablePks.length === 0) return rawResults
 
@@ -420,7 +390,7 @@ export class SelectQueryBuilder<
             let current = table
             let relation: any = null
             for (const name of path) {
-                relation = current._.relations[name]
+                relation = this.relationsOf(current)[name]
                 if (!relation) return null
                 current = relation.foreignTable
             }
@@ -482,7 +452,7 @@ export class SelectQueryBuilder<
 
             const attachRelations = (target: any, relData: any, table: AnyTable) => {
                 for (const [relName, data] of Object.entries(relData)) {
-                    const relationConfig = table._.relations[relName]
+                    const relationConfig = this.relationsOf(table)[relName]
                     if (!relationConfig) continue
 
                     const directData: any = {}
@@ -505,9 +475,8 @@ export class SelectQueryBuilder<
                     if (relationConfig.type === 'many') {
                         if (!target[relName]) target[relName] = []
                         if (hasData) {
-                            const relPks = Object.values(relationConfig.foreignTable._.columns)
-                                .filter((c: any) => c.options.primaryKey)
-                                .map((c: any) => c._.name)
+                            // Property keys: relation rows are keyed by TS names, not DB column names
+                            const relPks = primaryKeyColumnKeys(relationConfig.foreignTable)
                             const key = relPks.map((pk) => directData[pk]).join('_')
                             if (
                                 relPks.length === 0 ||

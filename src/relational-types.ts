@@ -13,16 +13,33 @@ export type InferRelationsMap<R extends Record<string, OneRelation | ManyRelatio
 }
 
 /** With/include object shape - matches NestedInclude from select builder */
-type WithShape = boolean | {
-    columns?: string[] | Record<string, boolean>
+export type WithShape = boolean | {
+    columns?: string[] | Record<string, boolean | undefined>
     with?: Record<string, WithShape>
+    // Listed so configs with only these keys still match (TS weak-type detection)
+    where?: unknown
+    orderBy?: unknown
+    limit?: number
+    offset?: number
 }
 
+/**
+ * Apply a `columns` selection to a model (Drizzle semantics): `{ a: true }` keeps only `a`;
+ * only-`false` entries drop those keys; anything else keeps the model as is.
+ */
+export type ApplyColumns<M, S> = S extends Record<string, boolean | undefined>
+    ? true extends S[keyof S]
+        ? Pick<M, { [K in keyof S]: S[K] extends true ? K : never }[keyof S] & keyof M>
+        : Omit<M, { [K in keyof S]: S[K] extends false ? K : never }[keyof S]>
+    : M
+
+type ColumnsOf<W> = W extends { columns?: infer S } ? S : undefined
+
 /** Map of table name -> relations() return type, for nested with support */
-type RelationsByTable = Record<string, Record<string, OneRelation | ManyRelation>>
+export type RelationsByTable = Record<string, Record<string, OneRelation | ManyRelation>>
 
 /** Get relations for a table from the all-relations map */
-type GetRelationsForTable<
+export type GetRelationsForTable<
     TTable extends AnyTable,
     TAllRelations extends RelationsByTable
 > = TAllRelations[TTable['_']['name']] extends Record<string, OneRelation | ManyRelation>
@@ -40,24 +57,23 @@ type InferNestedFields<
         : unknown
     : unknown
 
-/** Recursively build relation fields from a with object */
-type InferRelationFields<
+/** Recursively build relation fields from a with object; relations set to `false` are left out. */
+export type InferRelationFields<
     TTable extends AnyTable,
     TRelationsMap extends Record<string, { type: 'one' | 'many'; foreignTable: AnyTable }>,
     TAllRelations extends RelationsByTable,
     TWith extends Record<string, WithShape>
 > = {
-    [K in keyof TWith & keyof TRelationsMap]: TWith[K] extends false | undefined
-        ? never
-        : TRelationsMap[K] extends { type: 'one'; foreignTable: infer T; optional?: infer O }
+    [K in keyof TWith & keyof TRelationsMap as TWith[K] extends false | undefined ? never : K]:
+        TRelationsMap[K] extends { type: 'one'; foreignTable: infer T; optional?: infer O }
         ? T extends AnyTable
             ? ([O] extends [false]
-                ? InferSelectModel<T> & InferNestedFields<T, TWith[K], TAllRelations>
-                : (InferSelectModel<T> & InferNestedFields<T, TWith[K], TAllRelations>) | null)
+                ? ApplyColumns<InferSelectModel<T>, ColumnsOf<TWith[K]>> & InferNestedFields<T, TWith[K], TAllRelations>
+                : (ApplyColumns<InferSelectModel<T>, ColumnsOf<TWith[K]>> & InferNestedFields<T, TWith[K], TAllRelations>) | null)
             : never
         : TRelationsMap[K] extends { type: 'many'; foreignTable: infer T }
         ? T extends AnyTable
-            ? (InferSelectModel<T> & InferNestedFields<T, TWith[K], TAllRelations>)[]
+            ? (ApplyColumns<InferSelectModel<T>, ColumnsOf<TWith[K]>> & InferNestedFields<T, TWith[K], TAllRelations>)[]
             : never
         : never
 }

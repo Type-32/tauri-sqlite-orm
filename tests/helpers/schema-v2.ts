@@ -9,7 +9,6 @@ import {
     boolean,
     real,
     defineRelations,
-    eq,
     TauriORM,
 } from '../../src/index'
 import { MockDatabase } from './mock-db'
@@ -53,16 +52,16 @@ export const postTags = sqliteTable('post_tags', {
 
 // ─── Relations (v2 API) ───────────────────────────────────────────────────────
 
-const schema = { users, posts, tags, postTags }
+export const schema = { users, posts, tags, postTags }
 
-defineRelations(schema, (r) => ({
+export const relations = defineRelations(schema, (r) => ({
     users: {
         posts: r.many.posts({ from: r.users.id, to: r.posts.userId }),
         // Predefined filter: only published posts
         publishedPosts: r.many.posts({
             from: r.users.id,
             to: r.posts.userId,
-            where: (alias) => eq(r.posts.published, true, alias),
+            where: { published: true },
         }),
     },
     posts: {
@@ -90,8 +89,8 @@ defineRelations(schema, (r) => ({
 
 // ─── Factory ──────────────────────────────────────────────────────────────────
 
-export function createOrmV2(dbPath: string): { orm: TauriORM; db: MockDatabase } {
+export function createOrmV2(dbPath: string) {
     const db = MockDatabase.open(dbPath)
-    const orm = new TauriORM(db, schema)
+    const orm = new TauriORM(db, { schema, relations })
     return { orm, db }
 }

@@ -7,6 +7,7 @@ import {
     defineRelations,
     defineRelationsPart,
     eq,
+    RelationError,
 } from '../src/index'
 
 // Unit tests for the Relations v2 API: verify the internal relation config that
@@ -51,7 +52,7 @@ describe('Relations v2: defineRelations config mapping', () => {
         expect(config.references!.map((c) => c._.name)).toEqual(['id'])
     })
 
-    test('many back-reference (no from/to) stores no fields/references', () => {
+    test('many back-reference (no from/to) takes its join columns from the reverse one()', () => {
         const users = sqliteTable('users', { id: integer('id').primaryKey() })
         const posts = sqliteTable('posts', {
             id: integer('id').primaryKey(),
@@ -66,8 +67,44 @@ describe('Relations v2: defineRelations config mapping', () => {
         const config = users._.relations['posts']
         expect(config.type).toBe('many')
         expect(config.foreignTable).toBe(posts)
-        expect(config.fields).toBeUndefined()
-        expect(config.references).toBeUndefined()
+        expect(config.fields!.map((c) => c._.name)).toEqual(['user_id'])
+        expect(config.references!.map((c) => c._.name)).toEqual(['id'])
+    })
+
+    test('one() and many() without from/to are inferred from the single foreign key', () => {
+        const users = sqliteTable('users', { id: integer('id').primaryKey() })
+        const posts = sqliteTable('posts', {
+            id: integer('id').primaryKey(),
+            authorId: integer('author_id').notNull().references(() => users.id),
+        })
+
+        defineRelations({ users, posts }, (r) => ({
+            users: { posts: r.many.posts() },
+            posts: { author: r.one.users() },
+        }))
+
+        expect(posts._.relations['author'].fields!.map((c) => c._.name)).toEqual(['author_id'])
+        expect(posts._.relations['author'].references!.map((c) => c._.name)).toEqual(['id'])
+        expect(users._.relations['posts'].fields!.map((c) => c._.name)).toEqual(['author_id'])
+        expect(users._.relations['posts'].references!.map((c) => c._.name)).toEqual(['id'])
+    })
+
+    test('inference throws when two foreign keys link the tables', () => {
+        const users = sqliteTable('users', { id: integer('id').primaryKey() })
+        const messages = sqliteTable('messages', {
+            id: integer('id').primaryKey(),
+            fromId: integer('from_id').references(() => users.id),
+            toId: integer('to_id').references(() => users.id),
+        })
+
+        expect(() => defineRelations({ users, messages }, (r) => ({ messages: { sender: r.one.users() } }))).toThrow(RelationError)
+        expect(() => defineRelations({ users, messages }, (r) => ({ users: { sent: r.many.messages() } }))).toThrow(RelationError)
+        // Explicit from/to, or pairing by alias, resolves it
+        defineRelations({ users, messages }, (r) => ({
+            messages: { sender: r.one.users({ from: r.messages.fromId, to: r.users.id, alias: 'sent' }) },
+            users: { sent: r.many.messages({ alias: 'sent' }) },
+        }))
+        expect(users._.relations['sent'].fields!.map((c) => c._.name)).toEqual(['from_id'])
     })
 
     test('through() many-to-many maps to junctionTable + fromJunction + toJunction', () => {

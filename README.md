@@ -34,7 +34,7 @@ Make sure the SQL plugin is registered on the Rust side (see Tauri docs).
 
 ```typescript
 import Database from '@tauri-apps/plugin-sql'
-import { TauriORM, sqliteTable, integer, text, defineRelations, InferSelectModel, InferRelationalSelectModel } from '@type32/tauri-sqlite-orm'
+import { TauriORM, sqliteTable, integer, text, defineRelations } from '@type32/tauri-sqlite-orm'
 
 // Define tables
 const users = sqliteTable('users', {
@@ -54,7 +54,7 @@ const posts = sqliteTable('posts', {
 const schema = { users, posts }
 const relations = defineRelations(schema, (r) => ({
   users: {
-    posts: r.many.posts({ from: r.users.id, to: r.posts.userId }),
+    posts: r.many.posts(), // join inferred from posts.userId → users.id
   },
   posts: {
     user: r.one.users({ from: r.posts.userId, to: r.users.id }),
@@ -63,21 +63,16 @@ const relations = defineRelations(schema, (r) => ({
 
 // Initialize ORM
 const db = await Database.load('sqlite:mydb.db')
-const orm = new TauriORM(db, schema)
+const orm = new TauriORM(db, { schema, relations })
 
 // Run migrations
 await orm.migrate()
 
-// Query with relations
-const usersWithPosts = await orm
-  .select(users)
-  .include({ posts: true })
-  .all()
-
-// Type relational results with InferRelationalSelectModel
-type User = InferSelectModel<typeof users>
-const withPosts = { posts: true } as const
-type UserWithPosts = InferRelationalSelectModel<typeof users, typeof relations.users, typeof withPosts>
+// Relational query; the result type includes `posts`
+const usersWithPosts = await orm.query.users.findMany({
+  where: { email: { like: '%@example.com' } },
+  with: { posts: { orderBy: { id: 'desc' }, limit: 5 } },
+})
 ```
 
 ### Documentation
@@ -88,7 +83,7 @@ type UserWithPosts = InferRelationalSelectModel<typeof users, typeof relations.u
 
 ### Relations
 
-The ORM uses Drizzle's Relational Queries v2 model: define all relations in one place with `defineRelations`, then load them with `.include()`.
+The ORM uses Drizzle's Relational Queries v2 model: define all relations in one place with `defineRelations`, pass them to the ORM, then query with `orm.query.<table>.findMany({ with })`.
 
 1. **One-to-One / Many-to-One**: `r.one.<table>({ from, to })` — the current table references another
 2. **One-to-Many**: `r.many.<table>({ from, to })` — another table references the current table (no matching `one` required)

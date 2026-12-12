@@ -2,6 +2,9 @@ import { Expression, isExpression, Kysely, OperationNode, RawBuilder, RawNode, s
 import { DatabaseLike, PinnedConnection, TauriDialect } from './dialect'
 import { MigrationError, TauriORMError, TransactionNotSupportedError, TransactionRollbackError } from './errors'
 import type { Index, TableExtra } from './constraints'
+import { relationsByTableName, type RelationsValue } from './relations-v2'
+import { createRelationalQuery, type RelationalQuery } from './relational-query'
+import { compileFilter, type SQLFilter } from './filters'
 import {
     SelectQueryBuilder,
     InsertQueryBuilder,
@@ -329,26 +332,54 @@ export type SQLCondition = Expression<SqlBool>
 export type SQLAggregate<T = number> = Expression<T>
 export type SQLSubquery = Expression<any>
 
+export interface TauriORMConfig<TSchema extends Record<string, AnyTable>, TRelations extends RelationsValue> {
+    schema: TSchema
+    /** From defineRelations() (merge parts with spread). Omitted: relations attached to the tables are used (deprecated). */
+    relations?: TRelations
+}
+
 // Main ORM Class
-export class TauriORM {
+export class TauriORM<
+    TSchema extends Record<string, AnyTable> = Record<string, AnyTable>,
+    TRelations extends RelationsValue = {}
+> {
     private tables: Map<string, AnyTable> = new Map()
     private kysely: Kysely<any>
     /** 0 on the root instance; n inside the n-th nested transaction callback. */
     private txDepth = 0
+    private readonly config: TauriORMConfig<TSchema, TRelations>
+    private readonly relationsOf: (table: AnyTable) => Record<string, RelationConfig>
 
+    /** Relational queries: `orm.query.users.findMany({ where, with: { posts: true } })`. */
+    readonly query: RelationalQuery<TSchema, TRelations>
+
+    constructor(db: DatabaseLike, config?: TauriORMConfig<TSchema, TRelations>)
+    /** @deprecated Pass `{ schema, relations }` (relations from defineRelations()). */
+    constructor(db: DatabaseLike, schema?: TSchema)
     constructor(
         private db: DatabaseLike,
-        schema: Record<string, AnyTable> | undefined = undefined
+        configOrSchema?: TauriORMConfig<TSchema, TRelations> | TSchema
     ) {
         this.kysely = new Kysely({ dialect: new TauriDialect(db) })
+        // A schema may contain a table keyed `schema`; a config's `schema` is a record of tables, not a table
+        const isConfig = configOrSchema !== undefined && 'schema' in configOrSchema && !(configOrSchema.schema instanceof Table)
+        this.config = (isConfig ? configOrSchema : { schema: configOrSchema ?? {} }) as TauriORMConfig<TSchema, TRelations>
 
-        if (schema) {
-            for (const [, value] of Object.entries(schema)) {
-                if (value instanceof Table) {
-                    this.tables.set(value._.name, value)
-                }
-            }
+        for (const value of Object.values(this.config.schema)) {
+            if (value instanceof Table) this.tables.set(value._.name, value)
         }
+        const byName = this.config.relations && relationsByTableName(this.config.relations)
+        this.relationsOf = byName ? (table) => byName.get(table._.name) ?? {} : (table) => table._.relations
+        this.query = createRelationalQuery(this, this.config.schema, this.relationsOf)
+    }
+
+    /** Row count, optionally filtered by a condition (`eq(users.age, 30)`) or an object filter (`{ age: { gt: 18 } }`). */
+    async $count<T extends AnyTable>(table: T, where?: Expression<SqlBool> | SQLFilter<T>): Promise<number> {
+        let builder = this.select(table)
+        if (where) {
+            builder = builder.where(isExpression(where) ? where : compileFilter(where, table, table._.name, this.relationsOf))
+        }
+        return builder.count()
     }
 
     /**
@@ -754,9 +785,9 @@ export class TauriORM {
             console.warn(
                 `[Tauri-ORM] Table "${table._.name}" was not passed in the schema to the ORM constructor. Relations will not be available.`
             )
-            return new SelectQueryBuilder(this.kysely, table, columns)
+            return new SelectQueryBuilder(this.kysely, table, columns, this.relationsOf)
         }
-        return new SelectQueryBuilder(this.kysely, internalTable as T, columns)
+        return new SelectQueryBuilder(this.kysely, internalTable as T, columns, this.relationsOf)
     }
 
     insert<T extends AnyTable>(table: T): InsertQueryBuilder<T> {
@@ -805,7 +836,7 @@ export class TauriORM {
      * Requires `db.acquire()`; throws `TransactionNotSupportedError` on a stock plugin-sql Database.
      */
     async transaction<T>(
-        callback: (tx: TauriORM) => Promise<T>,
+        callback: (tx: TauriORM<TSchema, TRelations>) => Promise<T>,
         options?: { behavior?: 'deferred' | 'immediate' | 'exclusive' }
     ): Promise<T> {
         if (this.txDepth > 0) {
@@ -827,10 +858,10 @@ export class TauriORM {
         begin: string,
         commit: string,
         rollback: string[],
-        callback: (tx: TauriORM) => Promise<T>
+        callback: (tx: TauriORM<TSchema, TRelations>) => Promise<T>
     ): Promise<T> {
         await conn.execute(begin)
-        const tx = new TauriORM(conn, Object.fromEntries(this.tables))
+        const tx = new TauriORM<TSchema, TRelations>(conn, this.config)
         tx.txDepth = this.txDepth + 1
         try {
             const result = await callback(tx)

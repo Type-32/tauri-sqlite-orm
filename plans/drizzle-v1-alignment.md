@@ -150,6 +150,17 @@ Notes from implementation:
 
 ## Phase 3 — Relations and relational queries (minor, `0.8.0`)
 
+Status: **done**. Tests: `tests/relational-query.test.ts` (was `queries-v2.test.ts`; runtime + type assertions), `tests/relations-v2-unit.test.ts`.
+
+Notes from implementation:
+- **Deviation from 3.1:** `defineRelations` still attaches relations to the tables, because the deprecated `new TauriORM(db, schema)` form depends on it (compatibility policy). An ORM given `{ relations }` only uses those, so relations are per instance; the table attachment goes with the next major.
+- Relations are resolved once, inside `defineRelations`: one() first (from/to or the single FK), then many() (from/to, else the reverse one() matched by `alias`, else the single FK). Ambiguity throws `RelationError` at definition time. The query-time reverse lookups in the select builder and the filter compiler are gone. Pairing across `defineRelationsPart` parts only works through FK inference.
+- `OneRelation` / `ManyRelation` got a literal `kind`: with all-optional configs they became structurally identical, and many relations were typed as one.
+- `src/queries-v2.ts` → `src/relational-query.ts` (`orm.query`, types) + `src/filters.ts` (object filter compiler, `EmptyFilter`, shared with relation `where`). `relationalQuery()` is gone (it was unexported).
+- Behavior changes for experimental users: `RAW` gets column refs (`(t) => sql\`lower(${t.name})\``) instead of column objects; relation filters apply the relation's predefined `where`; nested/self relation filters get unique aliases (they shadowed the outer table before).
+- Also fixed: tables with a composite `primaryKey()` (e.g. `post_tags` since Phase 2) came back as raw rows from `.include()`, because grouping looked only at column-level PKs; relation-row dedupe compared DB column names with TS-keyed rows, collapsing rows whenever a PK's key differs from its column name; `applyIncludes` ran once per terminal call, so `paginate()` (count + all) duplicated the joins.
+- Not done: ordering by relations (`{ posts: 'desc(count)' }`), `extras` on relations, typed `with` results for the deprecated constructor form. With `with` + `limit`, `orderBy` sits inside the `_base` subquery; SQLite keeps that order in practice, but SQL doesn't guarantee it (pre-existing).
+
 ### 3.1 Relations as a value, not a side effect
 - `defineRelations` returns a relations object without mutating tables.
 - `new TauriORM(db, { schema, relations })`; keep `new TauriORM(db, schema)` + side-effect behavior deprecated for one major.
