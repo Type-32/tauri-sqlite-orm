@@ -1,5 +1,5 @@
 import { Kysely, sql } from 'kysely'
-import { InferInsertModel } from '../orm'
+import { InferInsertModel } from '../types'
 import { AnyTable, InferSelectModel } from '../types'
 import { MissingWhereClauseError, UpdateValidationError, ColumnNotFoundError } from '../errors'
 import { serializeValue, deserializeValue } from '../serialization'

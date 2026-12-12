@@ -74,8 +74,10 @@ describe('One-to-many: users.include({ posts })', () => {
             .include({ posts: true })
             .all()
 
-        const alice = rows.find(r => r.id === aliceId)
-        const bob = rows.find(r => r.id === bobId)
+        // .include() results aren't typed yet (Phase 3 of plans/drizzle-v1-alignment.md)
+        type WithPosts = { id: number; posts: unknown[] }
+        const alice = (rows as unknown as WithPosts[]).find(r => r.id === aliceId)
+        const bob = (rows as unknown as WithPosts[]).find(r => r.id === bobId)
 
         expect(alice).toBeDefined()
         expect(bob).toBeDefined()
@@ -84,12 +86,12 @@ describe('One-to-many: users.include({ posts })', () => {
     })
 
     test('post titles are correct', async () => {
-        const [alice] = await orm.select(users)
+        const [alice] = (await orm.select(users)
             .where(eq(users._.columns.id, aliceId, users._.name))
             .include({ posts: true })
-            .all()
+            .all()) as unknown as { posts: { title: string }[] }[]
 
-        const titles = (alice.posts as any[]).map((p: any) => p.title)
+        const titles = alice.posts.map((p) => p.title)
         expect(titles).toContain('Alice Post 1')
         expect(titles).toContain('Alice Post 2')
     })

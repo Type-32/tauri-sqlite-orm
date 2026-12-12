@@ -1,80 +1,78 @@
-// Column helpers
+// Column helpers. Every builder accepts `(name?, config?)` or `(config)`; an omitted name is filled
+// from the object key by sqliteTable() (or converted by snakeCase/camelCase.table()).
 import { SQLiteColumn } from './orm'
-import { Mode } from './types'
+import { AnySQLiteColumn, ColumnDataType, Mode } from './types'
 
-// Overloads for text() to handle config presence and infer literal types
-export function text<TName extends string>(
-    name: TName
-): SQLiteColumn<TName, 'TEXT', 'default', false, false, false, never, never>
-
-export function text<
+type Column<
     TName extends string,
-    const TConfig extends { mode?: 'default' | 'json'; enum?: readonly string[] }
->(
-    name: TName,
-    config: TConfig
-): SQLiteColumn<
+    TType extends ColumnDataType,
+    TMode extends Mode = 'default',
+    TEnum extends readonly string[] = never,
+> = SQLiteColumn<TName, TType, TMode, false, false, false, TEnum, never, false>
+
+function nameAndConfig<C>(a: string | C | undefined, b: C | undefined): [string, C | undefined] {
+    return typeof a === 'string' ? [a, b] : ['', a]
+}
+
+type TextConfig = { mode?: 'default' | 'json'; enum?: readonly string[] }
+type TextColumn<TName extends string, C extends TextConfig> = Column<
     TName,
     'TEXT',
-    TConfig['mode'] extends 'json' ? 'json' : 'default',
-    false,
-    false,
-    false,
-    TConfig['enum'] extends readonly string[] ? TConfig['enum'] : never,
-    never
+    C['mode'] extends 'json' ? 'json' : 'default',
+    C['enum'] extends readonly string[] ? C['enum'] : never
 >
 
-export function text(name: string, config?: any): any {
+export function text(): Column<string, 'TEXT'>
+export function text<const C extends TextConfig>(config: C): TextColumn<string, C>
+export function text<TName extends string>(name: TName): Column<TName, 'TEXT'>
+export function text<TName extends string, const C extends TextConfig>(name: TName, config: C): TextColumn<TName, C>
+export function text(a?: string | TextConfig, b?: TextConfig): AnySQLiteColumn {
+    const [name, config] = nameAndConfig(a, b)
     return new SQLiteColumn(name, 'TEXT', config)
 }
 
-// Overloads for integer() to handle config presence and infer literal mode types
-export function integer<TName extends string>(
-    name: TName
-): SQLiteColumn<TName, 'INTEGER', 'default', false, false, false, never, never>
+type IntegerConfig = { mode: Mode }
 
-export function integer<TName extends string, const TConfig extends { mode: Mode }>(
-    name: TName,
-    config: TConfig
-): SQLiteColumn<TName, 'INTEGER', TConfig['mode'], false, false, false, never, never>
-
-export function integer(name: string, config?: any): any {
+export function integer(): Column<string, 'INTEGER'>
+export function integer<const C extends IntegerConfig>(config: C): Column<string, 'INTEGER', C['mode']>
+export function integer<TName extends string>(name: TName): Column<TName, 'INTEGER'>
+export function integer<TName extends string, const C extends IntegerConfig>(name: TName, config: C): Column<TName, 'INTEGER', C['mode']>
+export function integer(a?: string | IntegerConfig, b?: IntegerConfig): AnySQLiteColumn {
+    const [name, config] = nameAndConfig(a, b)
     return new SQLiteColumn(name, 'INTEGER', config)
 }
 
-export const real = <TName extends string>(
-    name: TName
-) => new SQLiteColumn<TName, 'REAL', 'default', false, false, false, never, never>(name, 'REAL')
+export function real(): Column<string, 'REAL'>
+export function real<TName extends string>(name: TName): Column<TName, 'REAL'>
+export function real(name = ''): AnySQLiteColumn {
+    return new SQLiteColumn(name, 'REAL')
+}
 
-// Overloads for blob() to handle config presence and infer literal mode types
-export function blob<TName extends string>(
-    name: TName
-): SQLiteColumn<TName, 'BLOB', 'default', false, false, false, never, never>
+type BlobConfig = { mode: 'json' | 'bigint' | 'default' }
 
-export function blob<TName extends string, const TConfig extends { mode: 'json' | 'bigint' | 'default' }>(
-    name: TName,
-    config: TConfig
-): SQLiteColumn<TName, 'BLOB', TConfig['mode'], false, false, false, never, never>
-
-export function blob(name: string, config?: any): any {
+export function blob(): Column<string, 'BLOB'>
+export function blob<const C extends BlobConfig>(config: C): Column<string, 'BLOB', C['mode']>
+export function blob<TName extends string>(name: TName): Column<TName, 'BLOB'>
+export function blob<TName extends string, const C extends BlobConfig>(name: TName, config: C): Column<TName, 'BLOB', C['mode']>
+export function blob(a?: string | BlobConfig, b?: BlobConfig): AnySQLiteColumn {
+    const [name, config] = nameAndConfig(a, b)
     return new SQLiteColumn(name, 'BLOB', config)
 }
 
-export const boolean = <TName extends string>(
-    name: TName
-) => new SQLiteColumn<TName, 'BOOLEAN', 'default', false, false, false, never, never>(name, 'BOOLEAN')
+export function boolean(): Column<string, 'BOOLEAN'>
+export function boolean<TName extends string>(name: TName): Column<TName, 'BOOLEAN'>
+export function boolean(name = ''): AnySQLiteColumn {
+    return new SQLiteColumn(name, 'BOOLEAN')
+}
 
-// Overloads for numeric() to handle config presence and infer literal mode types
-export function numeric<TName extends string>(
-    name: TName
-): SQLiteColumn<TName, 'NUMERIC', 'default', false, false, false, never, never>
+type NumericConfig = { mode: 'bigint' | 'default' }
 
-export function numeric<TName extends string, const TConfig extends { mode: 'bigint' | 'default' }>(
-    name: TName,
-    config: TConfig
-): SQLiteColumn<TName, 'NUMERIC', TConfig['mode'], false, false, false, never, never>
-
-export function numeric(name: string, config?: any): any {
+export function numeric(): Column<string, 'NUMERIC'>
+export function numeric<const C extends NumericConfig>(config: C): Column<string, 'NUMERIC', C['mode']>
+export function numeric<TName extends string>(name: TName): Column<TName, 'NUMERIC'>
+export function numeric<TName extends string, const C extends NumericConfig>(name: TName, config: C): Column<TName, 'NUMERIC', C['mode']>
+export function numeric(a?: string | NumericConfig, b?: NumericConfig): AnySQLiteColumn {
+    const [name, config] = nameAndConfig(a, b)
     return new SQLiteColumn(name, 'NUMERIC', config)
 }
 

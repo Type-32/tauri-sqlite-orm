@@ -202,7 +202,7 @@ function compileRelationFilter(
     let fields = relation.fields
     let references = relation.references
     if (!fields || !references) {
-        const reverse = Object.values(foreignTable.relations).find(
+        const reverse = Object.values(foreignTable._.relations).find(
             (r) => r.foreignTable === parentTable && r.type === 'one' && r.fields && r.references
         )
         if (reverse?.fields && reverse?.references) {
@@ -236,7 +236,7 @@ export function compileFilter(filter: SQLFilter, table: AnyTable, alias?: string
         } else if (key === 'RAW') {
             parts.push((value as (columns: AnyTable['_']['columns']) => Condition)(table._.columns))
         } else {
-            const relation = table.relations[key]
+            const relation = table._.relations[key]
             if (relation) {
                 parts.push(compileRelationFilter(relation, table, tableAlias, value as SQLFilter))
             } else {
@@ -257,7 +257,7 @@ function toIncludeWith(table: AnyTable, spec: Record<string, RelationalWith>): R
             out[relName] = relSpec
             continue
         }
-        const foreignTable = table.relations[relName]?.foreignTable
+        const foreignTable = table._.relations[relName]?.foreignTable
         const entry: Record<string, unknown> = {}
         if (relSpec.columns !== undefined) entry.columns = relSpec.columns
         if (relSpec.with !== undefined && foreignTable) entry.with = toIncludeWith(foreignTable, relSpec.with)
@@ -306,7 +306,7 @@ function postProcess(
     for (const row of rows) {
         for (const [relName, relSpec] of Object.entries(spec)) {
             if (!relSpec || typeof relSpec === 'boolean') continue
-            const relation = table.relations[relName]
+            const relation = table._.relations[relName]
             if (!relation) continue
             const foreignTable = relation.foreignTable
             const value = row[relName]

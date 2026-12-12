@@ -52,11 +52,11 @@ type NestedInclude = boolean | {
     where?: (alias: string) => Condition
 }
 
-type ExtractRelationNames<T extends AnyTable> = T['relations'] extends Record<string, any>
-    ? keyof T['relations'] & string
+type ExtractRelationNames<T extends AnyTable> = T['_']['relations'] extends Record<string, any>
+    ? keyof T['_']['relations'] & string
     : never
 
-type IncludeRelations<T extends AnyTable> = T['relations'] extends Record<string, any>
+type IncludeRelations<T extends AnyTable> = T['_']['relations'] extends Record<string, any>
     ? Partial<Record<ExtractRelationNames<T>, NestedInclude>>
     : Record<string, never>
 
@@ -181,7 +181,7 @@ export class SelectQueryBuilder<
         if (depth > 10) return false
         for (const [relName, include] of Object.entries(relations)) {
             if (!include) continue
-            const rel = table.relations[relName]
+            const rel = table._.relations[relName]
             if (!rel) continue
             if (rel.foreignTable === table) return true
             if (typeof include === 'object' && include.with) {
@@ -240,7 +240,7 @@ export class SelectQueryBuilder<
             for (const [relationName, include] of Object.entries(relations)) {
                 if (!include) continue
 
-                const relation = parentTable.relations[relationName]
+                const relation = parentTable._.relations[relationName]
                 if (!relation) {
                     console.warn(
                         `[Tauri-ORM] Relation "${relationName}" not found on table "${parentTable._.name}". Skipping.`
@@ -310,7 +310,7 @@ export class SelectQueryBuilder<
                         let fields: AnySQLiteColumn[] | undefined = relation.fields
                         let references: AnySQLiteColumn[] | undefined = relation.references
                         if (!fields || !references) {
-                            const refRelation = Object.entries(foreignTable.relations).find(
+                            const refRelation = Object.entries(foreignTable._.relations).find(
                                 ([, r]) => r.foreignTable === parentTable
                             )
                             if (refRelation && refRelation[1].fields && refRelation[1].references) {
@@ -420,7 +420,7 @@ export class SelectQueryBuilder<
             let current = table
             let relation: any = null
             for (const name of path) {
-                relation = current.relations[name]
+                relation = current._.relations[name]
                 if (!relation) return null
                 current = relation.foreignTable
             }
@@ -482,7 +482,7 @@ export class SelectQueryBuilder<
 
             const attachRelations = (target: any, relData: any, table: AnyTable) => {
                 for (const [relName, data] of Object.entries(relData)) {
-                    const relationConfig = table.relations[relName]
+                    const relationConfig = table._.relations[relName]
                     if (!relationConfig) continue
 
                     const directData: any = {}

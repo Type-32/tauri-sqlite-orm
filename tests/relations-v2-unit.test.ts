@@ -25,7 +25,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id }) },
         }))
 
-        const config = posts.relations['author']
+        const config = posts._.relations['author']
         expect(config.type).toBe('one')
         expect(config.foreignTable).toBe(users)
         expect(config.fields!.map((c) => c._.name)).toEqual(['user_id'])
@@ -43,7 +43,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             users: { posts: r.many.posts({ from: r.users.id, to: r.posts.userId }) },
         }))
 
-        const config = users.relations['posts']
+        const config = users._.relations['posts']
         expect(config.type).toBe('many')
         expect(config.foreignTable).toBe(posts)
         // JOIN is `posts.<fields> = users.<references>` -> fields = foreign FK, references = parent PK.
@@ -63,7 +63,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id }) },
         }))
 
-        const config = users.relations['posts']
+        const config = users._.relations['posts']
         expect(config.type).toBe('many')
         expect(config.foreignTable).toBe(posts)
         expect(config.fields).toBeUndefined()
@@ -87,7 +87,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             },
         }))
 
-        const config = posts.relations['tags']
+        const config = posts._.relations['tags']
         expect(config.type).toBe('many')
         expect(config.foreignTable).toBe(tags)
         expect(config.junctionTable).toBe(postTags)
@@ -108,7 +108,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id, optional: false }) },
         }))
 
-        expect(posts.relations['author'].optional).toBe(false)
+        expect(posts._.relations['author'].optional).toBe(false)
     })
 
     test('alias propagates to config', () => {
@@ -122,7 +122,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id, alias: 'author_user' }) },
         }))
 
-        expect(posts.relations['author'].alias).toBe('author_user')
+        expect(posts._.relations['author'].alias).toBe('author_user')
     })
 
     test('where filter propagates to config', () => {
@@ -140,7 +140,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             },
         }))
 
-        expect(users.relations['publishedPosts'].where).toBe(whereFn)
+        expect(users._.relations['publishedPosts'].where).toBe(whereFn)
     })
 })
 
@@ -195,7 +195,7 @@ describe('Relations v2: defineRelations return value', () => {
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id }) },
         }))
 
-        expect(posts.relations['author'].type).toBe('one')
+        expect(posts._.relations['author'].type).toBe('one')
         expect(Object.keys(part)).toEqual(['posts'])
     })
 })

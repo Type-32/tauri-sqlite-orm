@@ -1,5 +1,6 @@
 // Core Types
-import { SQLiteColumn, Table } from './orm'
+import type { RawBuilder } from 'kysely'
+import type { SQLiteColumn, Table } from './orm'
 
 export type ColumnDataType = 'TEXT' | 'INTEGER' | 'REAL' | 'BLOB' | 'BOOLEAN' | 'NUMERIC'
 export type Mode = 'default' | 'timestamp' | 'timestamp_ms' | 'json' | 'boolean' | 'bigint'
@@ -33,11 +34,15 @@ export type ColumnValueTypes<TType extends ColumnDataType, TMode extends Mode> =
 // Column Options
 export interface ColumnOptions<TData, TEnum extends readonly string[] = readonly string[]> {
     notNull?: boolean
-    default?: TData
+    /** A literal value, or a `sql` expression emitted verbatim in the DDL (e.g. sql`(CURRENT_TIMESTAMP)`). */
+    default?: TData | RawBuilder<unknown>
     $defaultFn?: () => TData
     primaryKey?: boolean
     autoincrement?: boolean
     unique?: boolean
+    /** Constraint name for a column-level UNIQUE. */
+    uniqueName?: string
+    generated?: { as: RawBuilder<unknown> | (() => RawBuilder<unknown>); mode: 'virtual' | 'stored' }
     references?:
         | {
               table: AnyTable
@@ -55,33 +60,43 @@ export interface ColumnOptions<TData, TEnum extends readonly string[] = readonly
     enum?: TEnum
 }
 
-// Extract column value type for SELECT queries
-// For SELECT: only notNull matters for nullability (defaults/autoincrement don't make DB value non-null)
-export type ExtractColumnType<T extends AnySQLiteColumn> = 
-    T extends SQLiteColumn<infer _, infer TType, infer TMode, infer TNotNull, infer THasDefault, infer TAutoincrement, infer TEnum, infer TCustomType>
-        ? // First check if custom type is set (from $type<T>())
-          [TCustomType] extends [never]
-        ? // No custom type, check if it's an enum
-              [TEnum] extends [never]
-                ? // Not an enum, use ColumnValueTypes
-                  TNotNull extends true
-                    ? ColumnValueTypes<TType, TMode> // Non-nullable
-                    : ColumnValueTypes<TType, TMode> | null // Nullable
-                : // Enum type - return union of enum values, add null if nullable
-                  TNotNull extends true
-                    ? TEnum[number]
-                    : TEnum[number] | null
-            : // Custom type is set - use it and respect notNull
-              TNotNull extends true
-                ? TCustomType // Non-nullable custom type
-                : TCustomType | null // Nullable custom type
-                : never
+/** Value type ignoring nullability: `$type<T>()` wins, then `enum`, then the data type + mode. */
+type ColumnBaseType<T extends AnySQLiteColumn> = [T['_']['customType']] extends [never]
+    ? [T['_']['enum']] extends [never]
+        ? ColumnValueTypes<T['_']['dataType'], T['_']['mode']>
+        : T['_']['enum'][number]
+    : T['_']['customType']
+
+/** Column value type; only `notNull` decides nullability (defaults don't make a stored value non-null). */
+export type ExtractColumnType<T extends AnySQLiteColumn> = T['_']['notNull'] extends true
+    ? ColumnBaseType<T>
+    : ColumnBaseType<T> | null
+
 // Table Types
-export type AnySQLiteColumn = SQLiteColumn<any, any, any, any, any, any, any, any>
+export type AnySQLiteColumn = SQLiteColumn<any, any, any, any, any, any, any, any, any>
 export type AnyTable = Table<Record<string, AnySQLiteColumn>, string>
 // Infer Model Types
 export type InferSelectModel<T extends AnyTable> = {
     [K in keyof T['_']['columns']]: ExtractColumnType<T['_']['columns'][K]>
+}
+
+type InsertableKeys<TColumns extends Record<string, AnySQLiteColumn>> = {
+    [K in keyof TColumns]: TColumns[K]['_']['generated'] extends true ? never : K
+}[keyof TColumns]
+
+type IsOptionalOnInsert<C extends AnySQLiteColumn> = C['_']['notNull'] extends false
+    ? true
+    : C['_']['hasDefault'] extends true
+      ? true
+      : C['_']['autoincrement'] extends true
+        ? true
+        : false
+
+/** Insert shape: generated columns excluded; nullable, defaulted and autoincrement columns optional. */
+export type InferInsertModel<T extends AnyTable> = {
+    [K in InsertableKeys<T['_']['columns']> as IsOptionalOnInsert<T['_']['columns'][K]> extends true ? never : K]: ExtractColumnType<T['_']['columns'][K]>
+} & {
+    [K in InsertableKeys<T['_']['columns']> as IsOptionalOnInsert<T['_']['columns'][K]> extends true ? K : never]?: ExtractColumnType<T['_']['columns'][K]>
 }
 export type RelationType = 'one' | 'many'
 

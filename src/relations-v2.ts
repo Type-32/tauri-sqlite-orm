@@ -4,6 +4,7 @@
  */
 
 import { AnySQLiteColumn, AnyTable, ThroughRef } from './types'
+import { Table } from './orm'
 import type { Condition } from './operators'
 
 /** One relation: the current table belongs to one record of the foreign table (many-to-one / one-to-one). */
@@ -41,24 +42,11 @@ export class ManyRelation<T extends AnyTable = AnyTable> {
     ) {}
 }
 
-/** Type guard: is this value a Table instance (has _ with name + columns, and a relations map)? */
-function isTable(v: unknown): v is AnyTable {
-    if (typeof v !== 'object' || v === null) return false
-    const candidate = v as { _?: { name?: unknown; columns?: unknown }; relations?: unknown }
-    return (
-        typeof candidate._?.name === 'string' &&
-        typeof candidate._.columns === 'object' &&
-        candidate._.columns !== null &&
-        typeof candidate.relations === 'object' &&
-        candidate.relations !== null
-    )
-}
-
 /** Extract tables from a schema object (filters to Table instances). */
 function extractTables(schema: Record<string, unknown>): Record<string, AnyTable> {
     const tables: Record<string, AnyTable> = {}
     for (const [key, value] of Object.entries(schema)) {
-        if (isTable(value)) tables[key] = value
+        if (value instanceof Table) tables[key] = value
     }
     return tables
 }
@@ -187,7 +175,7 @@ function applyRelationsToTables(
 
         for (const [relName, relation] of Object.entries(rels)) {
             if (relation instanceof OneRelation) {
-                table.relations[relName] = {
+                table._.relations[relName] = {
                     type: 'one',
                     foreignTable: relation.foreignTable,
                     fields: relation.config?.fields,
@@ -198,7 +186,7 @@ function applyRelationsToTables(
             } else if (relation instanceof ManyRelation) {
                 const config = relation.config
                 if (config?.through) {
-                    table.relations[relName] = {
+                    table._.relations[relName] = {
                         type: 'many',
                         foreignTable: relation.foreignTable,
                         junctionTable: config.through.junctionTable,
@@ -209,7 +197,7 @@ function applyRelationsToTables(
                         where: config.where,
                     }
                 } else {
-                    table.relations[relName] = {
+                    table._.relations[relName] = {
                         type: 'many',
                         foreignTable: relation.foreignTable,
                         fields: config ? config.to : undefined,

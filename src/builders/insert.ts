@@ -1,5 +1,5 @@
 import { Kysely } from 'kysely'
-import { InferInsertModel } from '../orm'
+import { InferInsertModel } from '../types'
 import { AnySQLiteColumn, AnyTable, InferSelectModel } from '../types'
 import { InsertValidationError } from '../errors'
 import { serializeValue, deserializeValue } from '../serialization'
@@ -75,6 +75,13 @@ export class InsertQueryBuilder<T extends AnyTable> {
         }) as InferSelectModel<T>[]
     }
 
+    private valuesBuilder() {
+        const processed = this._dataSets.map((d) => this.serializeDataSet(this.processDefaults(d)))
+        // A single row of only defaults needs `DEFAULT VALUES`; `() VALUES ()` is a syntax error.
+        if (processed.length === 1 && Object.keys(processed[0]).length === 0) return this._builder.defaultValues()
+        return this._builder.values(processed.length === 1 ? processed[0] : processed)
+    }
+
     private serializeDataSet(data: Partial<InferInsertModel<T>>): Record<string, any> {
         const out: Record<string, any> = {}
         for (const [key, value] of Object.entries(data)) {
@@ -93,9 +100,7 @@ export class InsertQueryBuilder<T extends AnyTable> {
             )
         }
 
-        const processed = this._dataSets.map((d) => this.serializeDataSet(this.processDefaults(d)))
-
-        let builder = this._builder.values(processed.length === 1 ? processed[0] : processed)
+        let builder = this.valuesBuilder()
 
         if (this._onConflictAction === 'nothing') {
             if (this._conflictTarget.length > 0) {
@@ -147,8 +152,7 @@ export class InsertQueryBuilder<T extends AnyTable> {
                 'No data provided for insert. Use .values() to provide data.'
             )
         }
-        const processed = this._dataSets.map((d) => this.serializeDataSet(this.processDefaults(d)))
-        let builder = this._builder.values(processed.length === 1 ? processed[0] : processed)
+        let builder = this.valuesBuilder()
 
         if (this._onConflictAction === 'nothing') {
             if (this._conflictTarget.length > 0) {

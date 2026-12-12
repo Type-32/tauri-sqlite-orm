@@ -82,6 +82,17 @@ Found, not fixed (pre-existing; Phase 5 territory): manual-join rows come back w
 
 ## Phase 1 — Schema DX (minor, `0.6.0`)
 
+Status: **done**. Tests: `tests/schema-dx.test.ts` (runtime + type assertions checked by `tsc -p tests`).
+
+Notes from implementation:
+- `sqliteTable` **clones** every column. Without that, a column object shared between tables (a spread `...timestamps` bundle) got its `__table` overwritten by the last table, so Phase 0's table-qualified refs pointed at the wrong table. Side effect: a column held in a variable outside its table (`const c = integer(); sqliteTable('t', { c }); references(() => c)`) isn't the table's column; reference `t.c` instead.
+- Migration diffing now uses `PRAGMA table_xinfo`: `table_info` omits generated columns, so they'd be re-added on every run. Generated-ness changes recreate the table; virtual generated columns are added with `ALTER TABLE`, stored ones (and `sql` defaults, which may be non-constant) recreate.
+- Schema SQL (`sql` defaults, generated expressions) can't hold bound parameters; `${value}` throws `MigrationError` pointing at `sql.lit()` / `sql.ref()`. Making columns interpolatable as `sql` refs (Drizzle's `sql\`${users.name}\``) needs columns to implement Kysely's `Expression`, which collides with the builders' `isExpression` checks: deferred to Phase 5.
+- Schema signatures only gain fields (`gen`, `uq`) for columns that use them, so existing apps aren't flagged dirty.
+- Also fixed: inserting a single row of only defaults (`values({})`) emitted `() VALUES ()`; it now emits `DEFAULT VALUES`.
+- `ExtractColumnType` reads `T['_']` fields instead of positional `infer`; the duplicate `ExtractInsertColumnType` is gone and `InferInsertModel` lives in `types.ts`.
+- Added `@types/bun`, `tests/tsconfig.json` and a `typecheck` script (`tsc --noEmit && tsc -p tests`); tests had never been type-checked.
+
 ### 1.1 Columns as table properties (`users.id`)
 - `sqliteTable` returns `Table<TColumns, TName> & TColumns`; assign each column onto the table instance.
 - Move `relations` under `_` (`table._.relations`) so only `_` is reserved; throw in `sqliteTable` if a column key is `_`.

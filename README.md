@@ -38,16 +38,16 @@ import { TauriORM, sqliteTable, integer, text, defineRelations, InferSelectModel
 
 // Define tables
 const users = sqliteTable('users', {
-  id: integer('id').primaryKey().autoincrement(),
+  id: integer('id').primaryKey({ autoIncrement: true }),
   name: text('name').notNull(),
   email: text('email').notNull().unique(),
 })
 
 const posts = sqliteTable('posts', {
-  id: integer('id').primaryKey().autoincrement(),
+  id: integer('id').primaryKey({ autoIncrement: true }),
   title: text('title').notNull(),
   content: text('content').notNull(),
-  userId: integer('user_id').notNull().references(() => users._.columns.id, { onDelete: 'cascade' }),
+  userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
 })
 
 // Define relations (all in one place)

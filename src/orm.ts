@@ -1,6 +1,6 @@
-import { Expression, Kysely, SqlBool } from 'kysely'
+import { Expression, isExpression, Kysely, RawBuilder, SqlBool } from 'kysely'
 import { DatabaseLike, PinnedConnection, TauriDialect } from './dialect'
-import { TransactionNotSupportedError, TransactionRollbackError } from './errors'
+import { MigrationError, TauriORMError, TransactionNotSupportedError, TransactionRollbackError } from './errors'
 import {
     SelectQueryBuilder,
     InsertQueryBuilder,
@@ -14,11 +14,17 @@ import {
     ColumnDataType,
     ColumnOptions,
     ColumnValueTypes,
-    ExtractColumnType,
+    InferInsertModel,
+    InferSelectModel,
     Mode,
     RelationConfig,
     ThroughRef,
 } from './types'
+
+type FkAction = 'cascade' | 'set null' | 'set default' | 'restrict' | 'no action'
+
+/** A `sql` template value (vs. a literal default such as a JSON object). */
+const isSqlFragment = (value: unknown): value is RawBuilder<unknown> => isExpression(value)
 
 // Column class
 export class SQLiteColumn<
@@ -29,7 +35,8 @@ export class SQLiteColumn<
     THasDefault extends boolean = false,
     TAutoincrement extends boolean = false,
     TEnum extends readonly string[] = never,
-    TCustomType = never
+    TCustomType = never,
+    TGenerated extends boolean = false
 > {
     _: {
         name: TName
@@ -40,6 +47,7 @@ export class SQLiteColumn<
         autoincrement: TAutoincrement
         enum: TEnum
         customType: TCustomType
+        generated: TGenerated
     }
 
     /** Owning table, set by sqliteTable(). Enables references() and .through() to resolve tables. */
@@ -59,78 +67,108 @@ export class SQLiteColumn<
             autoincrement: (options.autoincrement ?? false) as TAutoincrement,
             enum: options.enum as TEnum,
             customType: undefined as TCustomType,
+            generated: (options.generated !== undefined) as TGenerated,
         }
     }
 
-    notNull(): SQLiteColumn<TName, TType, TMode, true, THasDefault, TAutoincrement, TEnum, TCustomType> {
-        return new SQLiteColumn(this._.name, this.type, { ...this.options, notNull: true, mode: this._.mode })
+    /** Copy with extra options; `AnySQLiteColumn` is assignable to each modifier's precise return type. */
+    private with(patch: ColumnOptions<ColumnValueTypes<TType, TMode>, TEnum>): AnySQLiteColumn {
+        return new SQLiteColumn(this._.name, this.type, { ...this.options, ...patch })
     }
 
+    notNull(): SQLiteColumn<TName, TType, TMode, true, THasDefault, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.with({ notNull: true })
+    }
+
+    /** Literal default, or a `sql` expression emitted verbatim in the DDL: `.default(sql\`(CURRENT_TIMESTAMP)\`)`. */
     default(
-        value: ColumnValueTypes<TType, TMode>
-    ): SQLiteColumn<TName, TType, TMode, TNotNull, true, TAutoincrement, TEnum, TCustomType> {
-        return new SQLiteColumn(this._.name, this.type, { ...this.options, default: value, mode: this._.mode })
+        value: ColumnValueTypes<TType, TMode> | RawBuilder<unknown>
+    ): SQLiteColumn<TName, TType, TMode, TNotNull, true, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.with({ default: value })
     }
 
+    /** Runtime default computed on insert when the value is omitted. */
     $defaultFn(
         fn: () => ColumnValueTypes<TType, TMode>
-    ): SQLiteColumn<TName, TType, TMode, TNotNull, true, TAutoincrement, TEnum, TCustomType> {
-        return new SQLiteColumn(this._.name, this.type, { ...this.options, $defaultFn: fn, mode: this._.mode })
+    ): SQLiteColumn<TName, TType, TMode, TNotNull, true, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.with({ $defaultFn: fn })
     }
 
-    primaryKey(): SQLiteColumn<TName, TType, TMode, true, THasDefault, TAutoincrement, TEnum, TCustomType> {
-        return new SQLiteColumn(
-            this._.name,
-            this.type,
-            { ...this.options, primaryKey: true, notNull: true, mode: this._.mode }
-        )
+    /** Alias of `$defaultFn` (Drizzle naming). */
+    $default(
+        fn: () => ColumnValueTypes<TType, TMode>
+    ): SQLiteColumn<TName, TType, TMode, TNotNull, true, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.$defaultFn(fn)
     }
 
-    autoincrement(): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, true, TEnum, TCustomType> {
-        return new SQLiteColumn(this._.name, this.type, { ...this.options, autoincrement: true, mode: this._.mode })
+    primaryKey<const TConfig extends { autoIncrement?: boolean } = {}>(
+        config?: TConfig
+    ): SQLiteColumn<
+        TName, TType, TMode, true, THasDefault,
+        TConfig['autoIncrement'] extends true ? true : TAutoincrement,
+        TEnum, TCustomType, TGenerated
+    > {
+        return this.with({ primaryKey: true, notNull: true, autoincrement: config?.autoIncrement ?? this._.autoincrement })
     }
 
-    unique(): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType> {
-        return new SQLiteColumn(this._.name, this.type, { ...this.options, unique: true, mode: this._.mode })
+    /** @deprecated Use `.primaryKey({ autoIncrement: true })`. */
+    autoincrement(): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, true, TEnum, TCustomType, TGenerated> {
+        return this.with({ autoincrement: true })
+    }
+
+    unique(name?: string): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.with({ unique: true, uniqueName: name })
     }
 
     /**
-     * Lazy reference (Drizzle-style) - use getter to allow self-refs and forward refs.
-     * Use table._.columns.columnName (e.g. references(() => users._.columns.id)).
-     * Accepts () => any to avoid TS7022/TS7024 on self-references (no import needed).
+     * Lazy reference (Drizzle-style) - use getter to allow self-refs and forward refs:
+     * `references(() => users.id)`. Accepts () => any to avoid TS7022/TS7024 on self-references.
      */
     references(
         getRef: () => any,
-        options?: { onDelete?: 'cascade' | 'set null' | 'set default' | 'restrict' | 'no action'; onUpdate?: 'cascade' | 'set null' | 'set default' | 'restrict' | 'no action' }
-    ): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType> {
-        return new SQLiteColumn(
-            this._.name,
-            this.type,
-            {
-                ...this.options,
-                references: {
-                    getRef: () => {
-                        const column = getRef()
-                        const table = column.__table
-                        if (!table) throw new Error(`Column ${column._.name} has no __table - ensure it belongs to a table created with sqliteTable()`)
-                        return { table, column }
-                    },
-                    onDelete: options?.onDelete,
-                    onUpdate: options?.onUpdate,
+        options?: { onDelete?: FkAction; onUpdate?: FkAction }
+    ): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.with({
+            references: {
+                getRef: () => {
+                    const column = getRef()
+                    const table = column.__table
+                    if (!table) throw new Error(`Column ${column._.name} has no __table - ensure it belongs to a table created with sqliteTable()`)
+                    return { table, column }
                 },
-                mode: this._.mode
-            }
-        )
+                onDelete: options?.onDelete,
+                onUpdate: options?.onUpdate,
+            },
+        })
     }
 
+    /** Runtime value set on every update when the column is not in `.set()`. */
     $onUpdateFn(
         fn: () => ColumnValueTypes<TType, TMode>
-    ): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType> {
-        return new SQLiteColumn(this._.name, this.type, { ...this.options, $onUpdateFn: fn, mode: this._.mode })
+    ): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.with({ $onUpdateFn: fn })
     }
 
-    $type<T>(): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, T> {
-        return this as any
+    /** Alias of `$onUpdateFn` (Drizzle naming). */
+    $onUpdate(
+        fn: () => ColumnValueTypes<TType, TMode>
+    ): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType, TGenerated> {
+        return this.$onUpdateFn(fn)
+    }
+
+    /**
+     * `GENERATED ALWAYS AS (expr)`; excluded from inserts and updates. Reference sibling columns with
+     * `sql.ref('db_name')`. SQLite can only `ALTER TABLE ADD` virtual generated columns; stored ones recreate the table.
+     */
+    generatedAlwaysAs(
+        expr: RawBuilder<unknown> | (() => RawBuilder<unknown>),
+        config?: { mode?: 'virtual' | 'stored' }
+    ): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType, true> {
+        return this.with({ generated: { as: expr, mode: config?.mode ?? 'virtual' } })
+    }
+
+    $type<T>(): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, T, TGenerated> {
+        return this as AnySQLiteColumn
     }
 
     /**
@@ -148,74 +186,69 @@ export class SQLiteColumn<
     }
 }
 
-type IsOptionalOnInsert<C extends AnySQLiteColumn> = C['_']['notNull'] extends false
-    ? true
-    : C['_']['hasDefault'] extends true
-    ? true
-    : C['_']['autoincrement'] extends true
-    ? true
-    : false
-
-type OptionalColumns<TColumns extends Record<string, AnySQLiteColumn>> = {
-    [K in keyof TColumns]: IsOptionalOnInsert<TColumns[K]> extends true ? K : never
-}[keyof TColumns]
-
-type RequiredColumns<TColumns extends Record<string, AnySQLiteColumn>> = {
-    [K in keyof TColumns]: IsOptionalOnInsert<TColumns[K]> extends true ? never : K
-}[keyof TColumns]
-
-// Extract column type for INSERT - respect notNull even when optional
-type ExtractInsertColumnType<T extends AnySQLiteColumn> = 
-    T extends SQLiteColumn<infer _, infer TType, infer TMode, infer TNotNull, infer THasDefault, infer TAutoincrement, infer TEnum, infer TCustomType>
-        ? // First check if custom type is set (from $type<T>())
-          [TCustomType] extends [never]
-            ? // No custom type, check if it's an enum
-              [TEnum] extends [never]
-                ? // Not an enum, use ColumnValueTypes
-                  TNotNull extends true
-                    ? ColumnValueTypes<TType, TMode> // Non-nullable
-                    : ColumnValueTypes<TType, TMode> | null // Nullable
-                : // Enum type
-                  TNotNull extends true
-                    ? TEnum[number]
-                    : TEnum[number] | null
-            : // Custom type is set
-              TNotNull extends true
-                ? TCustomType
-                : TCustomType | null
-        : never
-
-export type InferInsertModel<T extends AnyTable> = {
-    [K in RequiredColumns<T['_']['columns']>]: ExtractInsertColumnType<T['_']['columns'][K]>
-} & {
-    [K in OptionalColumns<T['_']['columns']>]?: ExtractInsertColumnType<T['_']['columns'][K]>
-}
-
 export class Table<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> {
     _: {
         name: TTableName
         columns: TColumns
+        relations: Record<string, RelationConfig>
     }
-    relations: Record<string, RelationConfig> = {}
+    /** Type-only: `typeof users.$inferSelect`. */
+    declare readonly $inferSelect: InferSelectModel<Table<TColumns, TTableName>>
+    /** Type-only: `typeof users.$inferInsert`. */
+    declare readonly $inferInsert: InferInsertModel<Table<TColumns, TTableName>>
 
     constructor(name: TTableName, columns: TColumns) {
-        this._ = {
-            name,
-            columns,
-        }
+        this._ = { name, columns, relations: {} }
     }
 }
 
+/** A table whose columns are also direct properties: `users.id === users._.columns.id`. */
+export type SQLiteTable<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> = Table<TColumns, TTableName> & TColumns
+
+function createTable<TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
+    tableName: TTableName,
+    columns: TColumns,
+    nameFromKey: (key: string) => string
+): SQLiteTable<TColumns, TTableName> {
+    const owned: Record<string, AnySQLiteColumn> = {}
+    for (const [key, column] of Object.entries(columns)) {
+        if (key === '_') throw new TauriORMError(`Table "${tableName}": "_" is reserved and cannot be used as a column key`)
+        // Clone: a column object shared between tables (e.g. a spread `timestamps` bundle) needs its own name and owner.
+        owned[key] = new SQLiteColumn(column._.name || nameFromKey(key), column.type, column.options)
+    }
+    const table = new Table(tableName, owned as TColumns)
+    for (const column of Object.values(owned)) column.__table = table
+    return Object.assign(table, owned as TColumns)
+}
+
+/** Define a table. Columns without an explicit name use their object key as the DB column name. */
 export const sqliteTable = <TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
     tableName: TTableName,
     columns: TColumns
-): Table<TColumns, TTableName> => {
-    const table = new Table(tableName, columns)
-    // Attach table to columns so references(() => table._.columns.id) can resolve table name
-    for (const col of Object.values(columns)) {
-        col.__table = table
-    }
-    return table
+): SQLiteTable<TColumns, TTableName> => createTable(tableName, columns, (key) => key)
+
+const words = (key: string) => key.match(/[A-Z]?[a-z]+|[0-9]+|[A-Z]+(?![a-z])/g) ?? [key]
+
+/** Tables whose unnamed columns get snake_case DB names: `fullName: text()` → `full_name`. */
+export const snakeCase = {
+    table: <TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
+        tableName: TTableName,
+        columns: TColumns
+    ): SQLiteTable<TColumns, TTableName> =>
+        createTable(tableName, columns, (key) => words(key).map((w) => w.toLowerCase()).join('_')),
+}
+
+/** Tables whose unnamed columns get camelCase DB names: `full_name: text()` → `fullName`. */
+export const camelCase = {
+    table: <TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
+        tableName: TTableName,
+        columns: TColumns
+    ): SQLiteTable<TColumns, TTableName> =>
+        createTable(tableName, columns, (key) =>
+            words(key)
+                .map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()))
+                .join('')
+        ),
 }
 
 // Kysely-based type aliases — kept for API surface compatibility
@@ -245,8 +278,27 @@ export class TauriORM {
         }
     }
 
+    /** Compile a `sql` fragment for DDL, where bound parameters are impossible. */
+    private ddlExpression(expr: RawBuilder<unknown>): string {
+        const { sql, parameters } = expr.compile(this.kysely)
+        if (parameters.length > 0) {
+            throw new MigrationError(
+                `Schema SQL cannot contain bound values (got ${parameters.length}): ${sql}. Use sql.raw(), sql.lit() or sql.ref() instead of \${value}.`
+            )
+        }
+        return sql
+    }
+
+    private generatedExpression(col: AnySQLiteColumn): string | undefined {
+        const generated = col.options.generated
+        if (!generated) return undefined
+        return this.ddlExpression(typeof generated.as === 'function' ? generated.as() : generated.as)
+    }
+
     private buildColumnDefinition(col: AnySQLiteColumn, forAlterTable: boolean = false): string {
         let sql = `${col._.name} ${col.type}`
+        const generated = this.generatedExpression(col)
+        if (generated) sql += ` GENERATED ALWAYS AS (${generated}) ${col.options.generated!.mode.toUpperCase()}`
         if (col.options.primaryKey && !forAlterTable) {
             sql += ' PRIMARY KEY'
             if (col._.autoincrement) {
@@ -254,10 +306,16 @@ export class TauriORM {
             }
         }
         if (col._.notNull) sql += ' NOT NULL'
-        if (col.options.unique) sql += ' UNIQUE'
+        if (col.options.unique) sql += col.options.uniqueName ? ` CONSTRAINT ${col.options.uniqueName} UNIQUE` : ' UNIQUE'
         if (col.options.default !== undefined) {
             const value = col.options.default
-            sql += ` DEFAULT ${typeof value === 'string' ? `'${value.replace(/'/g, "''")}'` : value}`
+            sql += ` DEFAULT ${
+                isSqlFragment(value)
+                    ? `(${this.ddlExpression(value)})`
+                    : typeof value === 'string'
+                      ? `'${value.replace(/'/g, "''")}'`
+                      : value
+            }`
         }
         if (col.options.references) {
             const ref = 'getRef' in col.options.references ? col.options.references.getRef() : col.options.references
@@ -316,7 +374,8 @@ export class TauriORM {
                 notnull: number
                 dflt_value: any
                 pk: number
-            }>>(`PRAGMA table_info('${tableName}')`)
+                hidden: number
+            }>>(`PRAGMA table_xinfo('${tableName}')`)
 
             const existingIndexes = await this.db.select<Array<{
                 name: string
@@ -419,7 +478,8 @@ export class TauriORM {
                     notnull: number
                     dflt_value: any
                     pk: number
-                }>>(`PRAGMA table_info('${tableName}')`)
+                    hidden: number
+                }>>(`PRAGMA table_xinfo('${tableName}')`)
                 
                 // Get existing UNIQUE constraints from indexes
                 const existingIndexes = await this.db.select<Array<{
@@ -513,9 +573,12 @@ export class TauriORM {
         // - Cannot add PRIMARY KEY
         // - Cannot add UNIQUE (without using a workaround)
         // - Can add NOT NULL only if column has a DEFAULT value
+        // - Cannot add a STORED generated column, or a non-constant DEFAULT (we don't evaluate sql defaults)
         if (column.options.primaryKey) return false
         if (column.options.unique) return false
         if (column._.notNull && column.options.default === undefined && !column.options.$defaultFn) return false
+        if (column.options.generated?.mode === 'stored') return false
+        if (isSqlFragment(column.options.default)) return false
         return true
     }
     
@@ -525,7 +588,11 @@ export class TauriORM {
         notnull: number
         dflt_value: any
         pk: number
+        hidden: number
     }): boolean {
+        // table_xinfo: hidden 2 = virtual generated, 3 = stored generated
+        if (!!column.options.generated !== (existing.hidden === 2 || existing.hidden === 3)) return true
+
         // Check if column type changed (normalize to uppercase)
         if (column.type.toUpperCase() !== existing.type.toUpperCase()) return true
         
@@ -555,10 +622,10 @@ export class TauriORM {
             .join(', ')
         await this.db.execute(`CREATE TABLE ${tempTableName} (${columnsSql})`)
         
-        // Copy data from old table (only columns that exist in both)
+        // Copy data from old table (only plain columns that exist in both; generated ones can't be written)
         const oldColumns = await this.db.select<Array<{ name: string }>>(`PRAGMA table_info('${tableName}')`)
         const oldColumnNames = oldColumns.map(c => c.name)
-        const newColumnNames = Object.values(table._.columns).map(c => c._.name)
+        const newColumnNames = Object.values(table._.columns).filter((c) => !c.options.generated).map((c) => c._.name)
         const commonColumns = oldColumnNames.filter(name => newColumnNames.includes(name))
         
         if (commonColumns.length > 0) {
@@ -740,14 +807,16 @@ export class TauriORM {
             ai: !!col._.autoincrement,
             nn: !!col._.notNull,
             unique: !!col.options.unique,
-            dv:
-                col.options.default && typeof col.options.default === 'object' && (col.options.default as any).raw
-                    ? { raw: (col.options.default as any).raw }
-                    : col.options.default ?? null,
+            dv: isSqlFragment(col.options.default)
+                ? { sql: this.ddlExpression(col.options.default) }
+                : col.options.default ?? null,
             hasDefaultFn: col.options.$defaultFn !== undefined,
             hasOnUpdateFn: col.options.$onUpdateFn !== undefined,
             onDelete: col.options.references?.onDelete ?? null,
             onUpdate: col.options.references?.onUpdate ?? null,
+            // Only present when used, so signatures of existing schemas don't change
+            ...(col.options.generated && { gen: { sql: this.generatedExpression(col), mode: col.options.generated.mode } }),
+            ...(col.options.uniqueName && { uq: col.options.uniqueName }),
         }
     }
 
@@ -799,7 +868,7 @@ export class TauriORM {
     }
 
     async doesColumnExist(tableName: string, columnName: string): Promise<boolean> {
-        const result = await this.db.select<{ name: string }[]>(`PRAGMA table_info('${tableName}')`)
+        const result = await this.db.select<{ name: string }[]>(`PRAGMA table_xinfo('${tableName}')`)
         return result.some((col) => col.name === columnName)
     }
 
@@ -817,6 +886,7 @@ export class TauriORM {
 }
 
 // Helper functions
-export const getTableColumns = <T extends AnyTable>(table: T) => {
-    return table._.columns
-}
+export const getColumns = <T extends AnyTable>(table: T): T['_']['columns'] => table._.columns
+
+/** @deprecated Use `getColumns` (Drizzle v1 name). */
+export const getTableColumns = getColumns
