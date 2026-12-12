@@ -87,7 +87,7 @@ Status: **done**. Tests: `tests/schema-dx.test.ts` (runtime + type assertions ch
 Notes from implementation:
 - `sqliteTable` **clones** every column. Without that, a column object shared between tables (a spread `...timestamps` bundle) got its `__table` overwritten by the last table, so Phase 0's table-qualified refs pointed at the wrong table. Side effect: a column held in a variable outside its table (`const c = integer(); sqliteTable('t', { c }); references(() => c)`) isn't the table's column; reference `t.c` instead.
 - Migration diffing now uses `PRAGMA table_xinfo`: `table_info` omits generated columns, so they'd be re-added on every run. Generated-ness changes recreate the table; virtual generated columns are added with `ALTER TABLE`, stored ones (and `sql` defaults, which may be non-constant) recreate.
-- Schema SQL (`sql` defaults, generated expressions) can't hold bound parameters; `${value}` throws `MigrationError` pointing at `sql.lit()` / `sql.ref()`. Making columns interpolatable as `sql` refs (Drizzle's `sql\`${users.name}\``) needs columns to implement Kysely's `Expression`, which collides with the builders' `isExpression` checks: deferred to Phase 5.
+- Schema SQL can't hold bound parameters. (Superseded in Phase 2: values and columns interpolated into schema SQL are now inlined.) Making columns interpolatable in *query* `sql` (Drizzle's `sql\`${users.name}\``) needs columns to implement Kysely's `Expression`, which collides with the builders' `isExpression` checks: deferred to Phase 5.
 - Schema signatures only gain fields (`gen`, `uq`) for columns that use them, so existing apps aren't flagged dirty.
 - Also fixed: inserting a single row of only defaults (`values({})`) emitted `() VALUES ()`; it now emits `DEFAULT VALUES`.
 - `ExtractColumnType` reads `T['_']` fields instead of positional `infer`; the duplicate `ExtractInsertColumnType` is gone and `InferInsertModel` lives in `types.ts`.
@@ -119,6 +119,17 @@ Notes from implementation:
 ---
 
 ## Phase 2 — Indexes and constraints (minor, `0.7.0`)
+
+Status: **done** (including 2.x). Tests: `tests/constraints.test.ts`.
+
+Notes from implementation:
+- **Fixed a data-loss bug in table rebuilds.** With foreign keys on (sqlx turns them on for every plugin-sql connection), `DROP TABLE` runs an implicit `DELETE` that fires `ON DELETE` actions: rebuilding a parent table silently emptied `ON DELETE CASCADE` children (reproduced), and `NO ACTION` children made the rebuild fail halfway. The temporary copy of a self-referencing table is itself such a child. Now: tables nobody references rebuild as before; otherwise the rebuild runs on a pinned connection (`acquire()`) with `foreign_keys = OFF`, inside a transaction, with `foreign_key_check` on the affected tables before `COMMIT`. Without `acquire()` it throws `MigrationError` before touching that table. Tests fail when the guard is removed (checked by mutation).
+- Diff rules: primary key (ordered, composite-aware), UNIQUE sets, foreign keys (column-level ones were never diffed before) via PRAGMAs; CHECK by exact clause text in `sqlite_master.sql` plus a CHECK count; indexes by exact `CREATE INDEX` text (SQLite stores it verbatim). Tables created by earlier versions (unquoted DDL) compare equal (tested).
+- Indexes missing from the schema are only dropped with `performDestructiveActions`: before this phase the only way to get an index was by hand, so existing apps may rely on them.
+- `checkMigration().changes` gains `indexesToCreate` / `indexesToDrop`.
+- Schema SQL now inlines interpolated values (escaped literals) and columns (unqualified quoted names): `check('adult', sql\`${t.age} >= ${18}\`)` works as in Drizzle. Operators (`isNull(t.x)`) still emit table-qualified names, which break inside the `__new_<table>` copy; use `sql` in schema SQL.
+- PRAGMAs use table-valued functions with bound names (`pragma_table_xinfo(?)`), and all generated DDL quotes identifiers.
+- Not done: `checkMigration()` doesn't flag that a rebuild will need `acquire()`; it only shows up as an error from `migrate()`. `_schema_meta` (used by `migrateIfDirty`) is listed in `tablesToDrop` and dropped by `performDestructiveActions` (pre-existing).
 
 - Third `sqliteTable` argument: `(t) => [ ... ]` returning an array of:
   `index(name).on(...cols).where(sql)`, `uniqueIndex(name).on(...)`, `unique(name?).on(...)`, `primaryKey({ columns, name? })`, `foreignKey({ columns, foreignColumns, name? }).onDelete(...)`, `check(name, sql)`.

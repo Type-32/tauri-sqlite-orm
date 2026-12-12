@@ -6,6 +6,7 @@ import {
     real,
     defineRelations,
     TauriORM,
+    primaryKey,
 } from '../../src/index'
 import { MockDatabase } from './mock-db'
 
@@ -41,10 +42,14 @@ export const tags = sqliteTable('tags', {
     name: text('name').notNull().unique(),
 })
 
-export const postTags = sqliteTable('post_tags', {
-    postId: integer('post_id').notNull().references(() => posts.id),
-    tagId: integer('tag_id').notNull().references(() => tags.id),
-})
+export const postTags = sqliteTable(
+    'post_tags',
+    {
+        postId: integer('post_id').notNull().references(() => posts.id),
+        tagId: integer('tag_id').notNull().references(() => tags.id),
+    },
+    (t) => [primaryKey({ columns: [t.postId, t.tagId] })]
+)
 
 // ─── Relations (v2 API) ───────────────────────────────────────────────────────
 

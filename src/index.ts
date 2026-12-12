@@ -4,6 +4,7 @@ export * from "./aggregates";
 export * from "./subquery";
 export * from "./builders";
 export * from "./column-helpers";
+export * from "./constraints";
 export * from "./types";
 export * from "./relational-types";
 export * from "./relations-v2";

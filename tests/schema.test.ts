@@ -164,7 +164,7 @@ describe('isSchemaDirty() and migrateIfDirty()', () => {
         const createSql = await db.select<any[]>(
             `SELECT sql FROM sqlite_master WHERE type='table' AND name='_self_ref_messages'`
         )
-        expect((createSql[0]?.sql ?? '').toUpperCase()).toContain('REFERENCES _SELF_REF_MESSAGES(ID)')
+        expect((createSql[0]?.sql ?? '').toUpperCase()).toContain('REFERENCES "_SELF_REF_MESSAGES"("ID")')
         await ormSelfRef.dropTable('_self_ref_messages')
     })
 

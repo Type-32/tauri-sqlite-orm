@@ -1,6 +1,7 @@
-import { Expression, isExpression, Kysely, RawBuilder, SqlBool } from 'kysely'
+import { Expression, isExpression, Kysely, OperationNode, RawBuilder, RawNode, sql, SqlBool, ValueNode } from 'kysely'
 import { DatabaseLike, PinnedConnection, TauriDialect } from './dialect'
 import { MigrationError, TauriORMError, TransactionNotSupportedError, TransactionRollbackError } from './errors'
+import type { Index, TableExtra } from './constraints'
 import {
     SelectQueryBuilder,
     InsertQueryBuilder,
@@ -22,6 +23,49 @@ import {
 } from './types'
 
 type FkAction = 'cascade' | 'set null' | 'set default' | 'restrict' | 'no action'
+
+/** Quote an identifier for DDL. */
+const q = (name: string) => `"${name.replace(/"/g, '""')}"`
+const columnList = (columns: AnySQLiteColumn[]) => columns.map((c) => q(c._.name)).join(', ')
+const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i])
+/** Comparable foreign key identity; SQLite reports unspecified actions as NO ACTION. */
+const fkKey = (from: string[], table: string, to: string[], onUpdate?: string, onDelete?: string) =>
+    `(${from.join(',')})>${table}(${to.join(',')}) U:${(onUpdate ?? 'no action').toUpperCase()} D:${(onDelete ?? 'no action').toUpperCase()}`
+
+const referencedColumn = (col: AnySQLiteColumn): { table: AnyTable; column: AnySQLiteColumn } | undefined => {
+    const refs = col.options.references
+    if (!refs) return undefined
+    return 'getRef' in refs ? refs.getRef() : refs
+}
+
+interface DbColumn {
+    name: string
+    type: string
+    notnull: number
+    dflt_value: unknown
+    pk: number
+    hidden: number
+}
+
+interface DbTableState {
+    columns: DbColumn[]
+    /** Sorted, comma-joined column lists of UNIQUE constraints. */
+    uniques: string[]
+    foreignKeys: string[]
+    tableSql: string
+    /** Explicit index name → its CREATE INDEX text. */
+    indexes: Map<string, string>
+}
+
+interface TableDiff {
+    columnsToAdd: AnySQLiteColumn[]
+    removedColumns: string[]
+    /** A change ALTER TABLE can't make: the table must be rebuilt. */
+    rebuild: boolean
+    indexesToCreate: Index[]
+    indexesToDrop: string[]
+    unknownIndexes: string[]
+}
 
 /** A `sql` template value (vs. a literal default such as a JSON object). */
 const isSqlFragment = (value: unknown): value is RawBuilder<unknown> => isExpression(value)
@@ -191,6 +235,8 @@ export class Table<TColumns extends Record<string, AnySQLiteColumn>, TTableName 
         name: TTableName
         columns: TColumns
         relations: Record<string, RelationConfig>
+        /** Indexes and table-level constraints from sqliteTable()'s third argument. */
+        extra: TableExtra[]
     }
     /** Type-only: `typeof users.$inferSelect`. */
     declare readonly $inferSelect: InferSelectModel<Table<TColumns, TTableName>>
@@ -198,17 +244,23 @@ export class Table<TColumns extends Record<string, AnySQLiteColumn>, TTableName 
     declare readonly $inferInsert: InferInsertModel<Table<TColumns, TTableName>>
 
     constructor(name: TTableName, columns: TColumns) {
-        this._ = { name, columns, relations: {} }
+        this._ = { name, columns, relations: {}, extra: [] }
     }
 }
 
 /** A table whose columns are also direct properties: `users.id === users._.columns.id`. */
 export type SQLiteTable<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> = Table<TColumns, TTableName> & TColumns
 
+/** Third argument of sqliteTable(): returns the table's indexes and table-level constraints. */
+export type TableExtraConfig<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> = (
+    table: SQLiteTable<TColumns, TTableName>
+) => TableExtra[]
+
 function createTable<TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
     tableName: TTableName,
     columns: TColumns,
-    nameFromKey: (key: string) => string
+    nameFromKey: (key: string) => string,
+    extraConfig: TableExtraConfig<TColumns, TTableName> | undefined
 ): SQLiteTable<TColumns, TTableName> {
     const owned: Record<string, AnySQLiteColumn> = {}
     for (const [key, column] of Object.entries(columns)) {
@@ -216,16 +268,31 @@ function createTable<TTableName extends string, TColumns extends Record<string, 
         // Clone: a column object shared between tables (e.g. a spread `timestamps` bundle) needs its own name and owner.
         owned[key] = new SQLiteColumn(column._.name || nameFromKey(key), column.type, column.options)
     }
-    const table = new Table(tableName, owned as TColumns)
+    const table = Object.assign(new Table(tableName, owned as TColumns), owned as TColumns)
     for (const column of Object.values(owned)) column.__table = table
-    return Object.assign(table, owned as TColumns)
+    if (extraConfig) {
+        table._.extra = extraConfig(table)
+        for (const extra of table._.extra) {
+            if ('columns' in extra && extra.columns.some((c) => c.__table !== table)) {
+                throw new TauriORMError(`Table "${tableName}": ${extra.kind} lists a column of another table; use this table's columns (the callback argument)`)
+            }
+            if (extra.kind === 'foreignKey' && new Set(extra.foreignColumns.map((c) => c.__table)).size !== 1) {
+                throw new TauriORMError(`Table "${tableName}": foreignKey foreignColumns must all belong to one table created with sqliteTable()`)
+            }
+        }
+    }
+    return table
 }
 
-/** Define a table. Columns without an explicit name use their object key as the DB column name. */
+/**
+ * Define a table. Columns without an explicit name use their object key as the DB column name.
+ * Optional third argument: `(t) => [index('…').on(t.a), primaryKey({ columns: [t.a, t.b] }), …]`.
+ */
 export const sqliteTable = <TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
     tableName: TTableName,
-    columns: TColumns
-): SQLiteTable<TColumns, TTableName> => createTable(tableName, columns, (key) => key)
+    columns: TColumns,
+    extraConfig?: TableExtraConfig<TColumns, TTableName>
+): SQLiteTable<TColumns, TTableName> => createTable(tableName, columns, (key) => key, extraConfig)
 
 const words = (key: string) => key.match(/[A-Z]?[a-z]+|[0-9]+|[A-Z]+(?![a-z])/g) ?? [key]
 
@@ -233,21 +300,27 @@ const words = (key: string) => key.match(/[A-Z]?[a-z]+|[0-9]+|[A-Z]+(?![a-z])/g)
 export const snakeCase = {
     table: <TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
         tableName: TTableName,
-        columns: TColumns
+        columns: TColumns,
+        extraConfig?: TableExtraConfig<TColumns, TTableName>
     ): SQLiteTable<TColumns, TTableName> =>
-        createTable(tableName, columns, (key) => words(key).map((w) => w.toLowerCase()).join('_')),
+        createTable(tableName, columns, (key) => words(key).map((w) => w.toLowerCase()).join('_'), extraConfig),
 }
 
 /** Tables whose unnamed columns get camelCase DB names: `full_name: text()` → `fullName`. */
 export const camelCase = {
     table: <TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
         tableName: TTableName,
-        columns: TColumns
+        columns: TColumns,
+        extraConfig?: TableExtraConfig<TColumns, TTableName>
     ): SQLiteTable<TColumns, TTableName> =>
-        createTable(tableName, columns, (key) =>
-            words(key)
-                .map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()))
-                .join('')
+        createTable(
+            tableName,
+            columns,
+            (key) =>
+                words(key)
+                    .map((w, i) => (i === 0 ? w.toLowerCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()))
+                    .join(''),
+            extraConfig
         ),
 }
 
@@ -278,15 +351,26 @@ export class TauriORM {
         }
     }
 
-    /** Compile a `sql` fragment for DDL, where bound parameters are impossible. */
-    private ddlExpression(expr: RawBuilder<unknown>): string {
-        const { sql, parameters } = expr.compile(this.kysely)
-        if (parameters.length > 0) {
-            throw new MigrationError(
-                `Schema SQL cannot contain bound values (got ${parameters.length}): ${sql}. Use sql.raw(), sql.lit() or sql.ref() instead of \${value}.`
-            )
+    /**
+     * Compile a schema `sql` fragment. DDL can't bind parameters, so interpolated values are inlined as
+     * escaped literals and interpolated columns as unqualified quoted names: sql`${t.age} >= ${18}` → "age" >= 18.
+     */
+    private ddlExpression(expr: Expression<unknown>): string {
+        const inline = (node: OperationNode): OperationNode => {
+            if (ValueNode.is(node)) {
+                return node.value instanceof SQLiteColumn
+                    ? sql.ref(node.value._.name).toOperationNode()
+                    : ValueNode.createImmediate(node.value)
+            }
+            if (RawNode.is(node)) return RawNode.create(node.sqlFragments, node.parameters.map(inline))
+            return node
         }
-        return sql
+        const node = inline(expr.toOperationNode())
+        try {
+            return sql`${{ toOperationNode: () => node }}`.compile(this.kysely).sql
+        } catch (e) {
+            throw new MigrationError(`Cannot inline a value into schema SQL: ${(e as Error).message}`)
+        }
     }
 
     private generatedExpression(col: AnySQLiteColumn): string | undefined {
@@ -296,20 +380,20 @@ export class TauriORM {
     }
 
     private buildColumnDefinition(col: AnySQLiteColumn, forAlterTable: boolean = false): string {
-        let sql = `${col._.name} ${col.type}`
+        let def = `${q(col._.name)} ${col.type}`
         const generated = this.generatedExpression(col)
-        if (generated) sql += ` GENERATED ALWAYS AS (${generated}) ${col.options.generated!.mode.toUpperCase()}`
+        if (generated) def += ` GENERATED ALWAYS AS (${generated}) ${col.options.generated!.mode.toUpperCase()}`
         if (col.options.primaryKey && !forAlterTable) {
-            sql += ' PRIMARY KEY'
+            def += ' PRIMARY KEY'
             if (col._.autoincrement) {
-                sql += ' AUTOINCREMENT'
+                def += ' AUTOINCREMENT'
             }
         }
-        if (col._.notNull) sql += ' NOT NULL'
-        if (col.options.unique) sql += col.options.uniqueName ? ` CONSTRAINT ${col.options.uniqueName} UNIQUE` : ' UNIQUE'
+        if (col._.notNull) def += ' NOT NULL'
+        if (col.options.unique) def += col.options.uniqueName ? ` CONSTRAINT ${q(col.options.uniqueName)} UNIQUE` : ' UNIQUE'
         if (col.options.default !== undefined) {
             const value = col.options.default
-            sql += ` DEFAULT ${
+            def += ` DEFAULT ${
                 isSqlFragment(value)
                     ? `(${this.ddlExpression(value)})`
                     : typeof value === 'string'
@@ -317,14 +401,151 @@ export class TauriORM {
                       : value
             }`
         }
-        if (col.options.references) {
-            const ref = 'getRef' in col.options.references ? col.options.references.getRef() : col.options.references
-            sql += ` REFERENCES ${ref.table._.name}(${ref.column._.name})`
-            const opts = col.options.references
-            if (opts.onDelete) sql += ` ON DELETE ${opts.onDelete.toUpperCase()}`
-            if (opts.onUpdate) sql += ` ON UPDATE ${opts.onUpdate.toUpperCase()}`
+        const ref = referencedColumn(col)
+        if (ref) {
+            def += ` REFERENCES ${q(ref.table._.name)}(${q(ref.column._.name)})`
+            const opts = col.options.references!
+            if (opts.onDelete) def += ` ON DELETE ${opts.onDelete.toUpperCase()}`
+            if (opts.onUpdate) def += ` ON UPDATE ${opts.onUpdate.toUpperCase()}`
         }
-        return sql
+        return def
+    }
+
+    private constraintSql(extra: Exclude<TableExtra, Index>): string {
+        const named = extra.name ? `CONSTRAINT ${q(extra.name)} ` : ''
+        switch (extra.kind) {
+            case 'unique':
+                return `${named}UNIQUE (${columnList(extra.columns)})`
+            case 'primaryKey':
+                return `${named}PRIMARY KEY (${columnList(extra.columns)})`
+            case 'foreignKey': {
+                let def = `${named}FOREIGN KEY (${columnList(extra.columns)}) REFERENCES ${q(extra.foreignColumns[0].__table!._.name)} (${columnList(extra.foreignColumns)})`
+                if (extra.deleteAction) def += ` ON DELETE ${extra.deleteAction.toUpperCase()}`
+                if (extra.updateAction) def += ` ON UPDATE ${extra.updateAction.toUpperCase()}`
+                return def
+            }
+            case 'check':
+                return `${named}CHECK (${this.ddlExpression(extra.condition)})`
+        }
+    }
+
+    private createTableSql(table: AnyTable, name: string = table._.name): string {
+        const parts = Object.values(table._.columns).map((col) => this.buildColumnDefinition(col))
+        for (const extra of table._.extra) if (extra.kind !== 'index') parts.push(this.constraintSql(extra))
+        return `CREATE TABLE ${q(name)} (${parts.join(', ')})`
+    }
+
+    private indexSql(table: AnyTable, idx: Index): string {
+        const where = idx.condition ? ` WHERE ${this.ddlExpression(idx.condition)}` : ''
+        return `CREATE ${idx.unique ? 'UNIQUE ' : ''}INDEX ${q(idx.name)} ON ${q(table._.name)} (${columnList(idx.columns)})${where}`
+    }
+
+    private async existingTableNames(): Promise<Set<string>> {
+        const rows = await this.db.select<{ name: string }[]>(
+            `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`
+        )
+        return new Set(rows.map((t) => t.name))
+    }
+
+    private async readTableState(name: string): Promise<DbTableState> {
+        const columns = await this.db.select<DbColumn[]>(`SELECT * FROM pragma_table_xinfo(?)`, [name])
+        const indexList = await this.db.select<{ name: string; origin: string }[]>(
+            `SELECT name, origin FROM pragma_index_list(?)`,
+            [name]
+        )
+        const uniques: string[] = []
+        for (const idx of indexList.filter((i) => i.origin === 'u')) {
+            const info = await this.db.select<{ name: string }[]>(`SELECT name FROM pragma_index_info(?) ORDER BY seqno`, [idx.name])
+            uniques.push(info.map((c) => c.name).sort().join(','))
+        }
+        const fkRows = await this.db.select<
+            { id: number; table: string; from: string; to: string; on_update: string; on_delete: string }[]
+        >(`SELECT * FROM pragma_foreign_key_list(?) ORDER BY id, seq`, [name])
+        const fkGroups = new Map<number, typeof fkRows>()
+        for (const row of fkRows) fkGroups.set(row.id, [...(fkGroups.get(row.id) ?? []), row])
+        const foreignKeys = [...fkGroups.values()].map((rows) =>
+            fkKey(rows.map((r) => r.from), rows[0].table, rows.map((r) => r.to), rows[0].on_update, rows[0].on_delete)
+        )
+        const objects = await this.db.select<{ type: string; name: string; sql: string | null }[]>(
+            `SELECT type, name, sql FROM sqlite_master WHERE tbl_name = ?`,
+            [name]
+        )
+        return {
+            columns,
+            uniques: uniques.sort(),
+            foreignKeys: foreignKeys.sort(),
+            tableSql: objects.find((o) => o.type === 'table')?.sql ?? '',
+            // Auto-indexes (UNIQUE / PK) have no SQL; only explicit CREATE INDEX statements are listed
+            indexes: new Map(objects.filter((o) => o.type === 'index' && o.sql).map((o) => [o.name, o.sql!])),
+        }
+    }
+
+    /** What it takes to bring an existing table in line with the schema (shared by checkMigration and migrate). */
+    private diffTable(table: AnyTable, db: DbTableState): TableDiff {
+        const columns = Object.values(table._.columns)
+        const dbColumns = new Map(db.columns.map((c) => [c.name, c]))
+        const columnsToAdd: AnySQLiteColumn[] = []
+        let rebuild = false
+        for (const column of columns) {
+            const existing = dbColumns.get(column._.name)
+            if (!existing) {
+                if (this.canAddColumnWithAlter(column)) columnsToAdd.push(column)
+                else rebuild = true
+            } else if (this.hasColumnDefinitionChanged(column, existing)) {
+                rebuild = true
+            }
+        }
+        const schemaColumnNames = new Set(columns.map((c) => c._.name))
+        const removedColumns = db.columns.map((c) => c.name).filter((name) => !schemaColumnNames.has(name))
+
+        // Constraints SQLite can't ALTER: primary key, UNIQUE, foreign keys, CHECK
+        const extras = table._.extra
+        const pkConstraint = extras.find((e) => e.kind === 'primaryKey')
+        const pk = (pkConstraint ? pkConstraint.columns : columns.filter((c) => c.options.primaryKey)).map((c) => c._.name)
+        const dbPk = db.columns.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name)
+        const uniques = [
+            ...columns.filter((c) => c.options.unique).map((c) => c._.name),
+            ...extras.flatMap((e) => (e.kind === 'unique' ? [e.columns.map((c) => c._.name).sort().join(',')] : [])),
+        ].sort()
+        const added = new Set(columnsToAdd)
+        const foreignKeys = [
+            // A column added with ALTER TABLE brings its own REFERENCES clause
+            ...columns.filter((c) => !added.has(c)).flatMap((c) => {
+                const ref = referencedColumn(c)
+                const opts = c.options.references
+                return ref ? [fkKey([c._.name], ref.table._.name, [ref.column._.name], opts?.onUpdate, opts?.onDelete)] : []
+            }),
+            ...extras.flatMap((e) =>
+                e.kind === 'foreignKey'
+                    ? [fkKey(e.columns.map((c) => c._.name), e.foreignColumns[0].__table!._.name, e.foreignColumns.map((c) => c._.name), e.updateAction, e.deleteAction)]
+                    : []
+            ),
+        ].sort()
+        // No PRAGMA lists CHECK constraints: match our exact clauses against the stored CREATE TABLE text
+        const checks = extras.flatMap((e) => (e.kind === 'check' ? [this.constraintSql(e)] : []))
+        const checksMatch =
+            checks.every((c) => db.tableSql.includes(c)) && (db.tableSql.match(/\bCHECK\s*\(/gi)?.length ?? 0) === checks.length
+        if (!sameList(pk, dbPk) || !sameList(uniques, db.uniques) || !sameList(foreignKeys, db.foreignKeys) || !checksMatch) {
+            rebuild = true
+        }
+
+        // SQLite stores CREATE INDEX text verbatim, so equal text means an unchanged index
+        const indexesToCreate: Index[] = []
+        const indexesToDrop: string[] = []
+        for (const idx of this.indexes(table)) {
+            const existing = db.indexes.get(idx.name)
+            if (existing === this.indexSql(table, idx)) continue
+            if (existing !== undefined) indexesToDrop.push(idx.name)
+            indexesToCreate.push(idx)
+        }
+        const schemaIndexes = new Set(this.indexes(table).map((i) => i.name))
+        const unknownIndexes = [...db.indexes.keys()].filter((name) => !schemaIndexes.has(name))
+
+        return { columnsToAdd, removedColumns, rebuild, indexesToCreate, indexesToDrop, unknownIndexes }
+    }
+
+    private indexes(table: AnyTable): Index[] {
+        return table._.extra.filter((e): e is Index => e.kind === 'index')
     }
 
     async checkMigration(): Promise<{
@@ -334,111 +555,45 @@ export class TauriORM {
             tablesToRecreate: string[]
             tablesToDrop: string[]
             columnsToAdd: Array<{ table: string; column: string }>
+            /** Missing or changed indexes on existing tables (changed ones are also in indexesToDrop). */
+            indexesToCreate: Array<{ table: string; index: string }>
+            /** Changed indexes, plus indexes not in the schema (those are only dropped with performDestructiveActions). */
+            indexesToDrop: Array<{ table: string; index: string }>
         }
     }> {
-        const dbTables = await this.db.select<{ name: string }[]>(
-            `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`
-        )
-        const dbTableNames = new Set(dbTables.map((t) => t.name))
-        const schemaTableNames = new Set(Array.from(this.tables.keys()))
-
+        const dbTableNames = await this.existingTableNames()
         const changes = {
             tablesToCreate: [] as string[],
             tablesToRecreate: [] as string[],
-            tablesToDrop: [] as string[],
+            tablesToDrop: [...dbTableNames].filter((name) => !this.tables.has(name)),
             columnsToAdd: [] as Array<{ table: string; column: string }>,
+            indexesToCreate: [] as Array<{ table: string; index: string }>,
+            indexesToDrop: [] as Array<{ table: string; index: string }>,
         }
 
-        // Check tables to create
-        for (const tableName of schemaTableNames) {
-            if (!dbTableNames.has(tableName)) {
-                changes.tablesToCreate.push(tableName)
-            }
-        }
-
-        // Check tables to drop
-        for (const tableName of dbTableNames) {
-            if (!schemaTableNames.has(tableName)) {
-                changes.tablesToDrop.push(tableName)
-            }
-        }
-
-        // Check for table recreation and column additions
         for (const table of this.tables.values()) {
             const tableName = table._.name
-            if (!dbTableNames.has(tableName)) continue
-
-            const existingTableInfo = await this.db.select<Array<{
-                name: string
-                type: string
-                notnull: number
-                dflt_value: any
-                pk: number
-                hidden: number
-            }>>(`PRAGMA table_xinfo('${tableName}')`)
-
-            const existingIndexes = await this.db.select<Array<{
-                name: string
-                unique: number
-                origin: string
-            }>>(`PRAGMA index_list('${tableName}')`)
-
-            const uniqueColumns = new Set<string>()
-            for (const index of existingIndexes) {
-                if (index.unique === 1 && index.origin === 'u') {
-                    const indexInfo = await this.db.select<Array<{ name: string }>>(`PRAGMA index_info('${index.name}')`)
-                    if (indexInfo.length === 1) {
-                        uniqueColumns.add(indexInfo[0].name)
-                    }
-                }
+            if (!dbTableNames.has(tableName)) {
+                changes.tablesToCreate.push(tableName)
+                continue
             }
-
-            const existingColumns = new Map(existingTableInfo.map(c => [c.name, c]))
-            const schemaColumns = table._.columns
-
-            let needsRecreate = false
-
-            for (const [colName, column] of Object.entries(schemaColumns)) {
-                const dbColName = column._.name
-                const existing = existingColumns.get(dbColName)
-
-                if (!existing) {
-                    if (!this.canAddColumnWithAlter(column)) {
-                        needsRecreate = true
-                        break
-                    }
-                    changes.columnsToAdd.push({ table: tableName, column: dbColName })
-                } else {
-                    const hasUniqueInDB = uniqueColumns.has(dbColName)
-                    const wantsUnique = !!column.options.unique
-
-                    if (hasUniqueInDB !== wantsUnique || this.hasColumnDefinitionChanged(column, existing)) {
-                        needsRecreate = true
-                        break
-                    }
-                }
-            }
-
-            // Check for removed columns (existingCol is DB name)
-            for (const existingCol of existingColumns.keys()) {
-                const schemaHasCol = Object.values(schemaColumns).some((c) => c._.name === existingCol)
-                if (!schemaHasCol) {
-                    needsRecreate = true
-                    break
-                }
-            }
-
-            if (needsRecreate) {
+            const diff = this.diffTable(table, await this.readTableState(tableName))
+            if (diff.rebuild || diff.removedColumns.length > 0) {
                 changes.tablesToRecreate.push(tableName)
+                continue
             }
+            changes.columnsToAdd.push(...diff.columnsToAdd.map((c) => ({ table: tableName, column: c._.name })))
+            changes.indexesToCreate.push(...diff.indexesToCreate.map((i) => ({ table: tableName, index: i.name })))
+            changes.indexesToDrop.push(
+                ...[...diff.indexesToDrop, ...diff.unknownIndexes].map((index) => ({ table: tableName, index }))
+            )
         }
 
         const safe = changes.tablesToRecreate.length === 0 && changes.tablesToDrop.length === 0
-
         return { safe, changes }
     }
 
-    async migrate(options?: { 
+    async migrate(options?: {
         performDestructiveActions?: boolean
         dryRun?: boolean
     }): Promise<void> {
@@ -449,125 +604,42 @@ export class TauriORM {
             console.log('  Tables to recreate (DESTRUCTIVE):', check.changes.tablesToRecreate)
             console.log('  Tables to drop:', check.changes.tablesToDrop)
             console.log('  Columns to add:', check.changes.columnsToAdd)
+            console.log('  Indexes to create:', check.changes.indexesToCreate)
+            console.log('  Indexes to drop:', check.changes.indexesToDrop)
             console.log('  Safe migration:', check.safe)
             return
         }
-        const dbTables = await this.db.select<{ name: string }[]>(
-            `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`
-        )
-        const dbTableNames = new Set(dbTables.map((t) => t.name))
-        const schemaTableNames = new Set(Array.from(this.tables.keys()))
+        const destructive = options?.performDestructiveActions ?? false
+        const dbTableNames = await this.existingTableNames()
 
-        // Create/update tables
         for (const table of this.tables.values()) {
             const tableName = table._.name
-            const tableExists = dbTableNames.has(tableName)
-
-            if (!tableExists) {
-                // Table does not exist, create it
-                const columnsSql = Object.values(table._.columns)
-                    .map((col) => this.buildColumnDefinition(col))
-                    .join(', ')
-                const createSql = `CREATE TABLE ${tableName} (${columnsSql})`
-                await this.db.execute(createSql)
-            } else {
-                // Table exists, check for schema changes
-                const existingTableInfo = await this.db.select<Array<{
-                    name: string
-                    type: string
-                    notnull: number
-                    dflt_value: any
-                    pk: number
-                    hidden: number
-                }>>(`PRAGMA table_xinfo('${tableName}')`)
-                
-                // Get existing UNIQUE constraints from indexes
-                const existingIndexes = await this.db.select<Array<{
-                    name: string
-                    unique: number
-                    origin: string
-                }>>(`PRAGMA index_list('${tableName}')`)
-                
-                const uniqueColumns = new Set<string>()
-                for (const index of existingIndexes) {
-                    if (index.unique === 1 && index.origin === 'u') {
-                        const indexInfo = await this.db.select<Array<{ name: string }>>(`PRAGMA index_info('${index.name}')`)
-                        if (indexInfo.length === 1) {
-                            uniqueColumns.add(indexInfo[0].name)
-                        }
-                    }
-                }
-                
-                const existingColumns = new Map(existingTableInfo.map(c => [c.name, c]))
-                const schemaColumns = table._.columns
-                
-                // Check if we need to recreate the table (column definition changes)
-                let needsRecreate = false
-                const columnsToAdd: AnySQLiteColumn[] = []
-                
-                for (const [colName, column] of Object.entries(schemaColumns)) {
-                    const dbColName = column._.name
-                    const existing = existingColumns.get(dbColName)
-                    
-                    if (!existing) {
-                        // New column - check if it can be added with ALTER TABLE
-                        if (this.canAddColumnWithAlter(column)) {
-                            columnsToAdd.push(column)
-                        } else {
-                            needsRecreate = true
-                            break
-                        }
-                    } else {
-                        // Existing column - check if definition changed
-                        const hasUniqueInDB = uniqueColumns.has(dbColName)
-                        const wantsUnique = !!column.options.unique
-                        
-                        if (hasUniqueInDB !== wantsUnique) {
-                            needsRecreate = true
-                            break
-                        }
-                        
-                        if (this.hasColumnDefinitionChanged(column, existing)) {
-                            needsRecreate = true
-                            break
-                        }
-                    }
-                }
-                
-                // Check for removed columns (existingCol is DB name)
-                if (options?.performDestructiveActions) {
-                    for (const existingCol of existingColumns.keys()) {
-                        const schemaHasCol = Object.values(schemaColumns).some((c) => c._.name === existingCol)
-                        if (!schemaHasCol) {
-                            needsRecreate = true
-                            break
-                        }
-                    }
-                }
-                
-                if (needsRecreate) {
-                    // Recreate table with new schema
-                    await this.recreateTable(tableName, table)
-                } else if (columnsToAdd.length > 0) {
-                    // Just add new columns with ALTER TABLE
-                    for (const column of columnsToAdd) {
-                        const columnSql = this.buildColumnDefinition(column, true)
-                        await this.db.execute(`ALTER TABLE ${tableName} ADD COLUMN ${columnSql}`)
-                    }
-                }
+            if (!dbTableNames.has(tableName)) {
+                await this.db.execute(this.createTableSql(table))
+                for (const idx of this.indexes(table)) await this.db.execute(this.indexSql(table, idx))
+                continue
             }
+            const diff = this.diffTable(table, await this.readTableState(tableName))
+            if (diff.rebuild || (destructive && diff.removedColumns.length > 0)) {
+                await this.rebuildTable(table)
+                continue
+            }
+            for (const column of diff.columnsToAdd) {
+                await this.db.execute(`ALTER TABLE ${q(tableName)} ADD COLUMN ${this.buildColumnDefinition(column, true)}`)
+            }
+            for (const index of destructive ? [...diff.indexesToDrop, ...diff.unknownIndexes] : diff.indexesToDrop) {
+                await this.db.execute(`DROP INDEX ${q(index)}`)
+            }
+            for (const idx of diff.indexesToCreate) await this.db.execute(this.indexSql(table, idx))
         }
 
-        // Drop extra tables if destructive actions are enabled
-        if (options?.performDestructiveActions) {
+        if (destructive) {
             for (const tableName of dbTableNames) {
-                if (!schemaTableNames.has(tableName)) {
-                    await this.dropTable(tableName)
-                }
+                if (!this.tables.has(tableName)) await this.dropTable(tableName)
             }
         }
     }
-    
+
     private canAddColumnWithAlter(column: AnySQLiteColumn): boolean {
         // SQLite ALTER TABLE ADD COLUMN has limitations:
         // - Cannot add PRIMARY KEY
@@ -581,63 +653,96 @@ export class TauriORM {
         if (isSqlFragment(column.options.default)) return false
         return true
     }
-    
-    private hasColumnDefinitionChanged(column: AnySQLiteColumn, existing: {
-        name: string
-        type: string
-        notnull: number
-        dflt_value: any
-        pk: number
-        hidden: number
-    }): boolean {
+
+    private hasColumnDefinitionChanged(column: AnySQLiteColumn, existing: DbColumn): boolean {
         // table_xinfo: hidden 2 = virtual generated, 3 = stored generated
         if (!!column.options.generated !== (existing.hidden === 2 || existing.hidden === 3)) return true
-
-        // Check if column type changed (normalize to uppercase)
         if (column.type.toUpperCase() !== existing.type.toUpperCase()) return true
-        
-        // Check if NOT NULL changed
         if (column._.notNull !== (existing.notnull === 1)) return true
-        
-        // Check if PRIMARY KEY changed
-        if (!!column.options.primaryKey !== (existing.pk === 1)) return true
-        
-        // Check if default value changed
+        // Primary keys are compared per table in diffTable (composite keys span columns)
         const hasDefault = column.options.default !== undefined
         const existingHasDefault = existing.dflt_value !== null
-        if (hasDefault !== existingHasDefault) return true
-        
-        // Check UNIQUE constraint (requires checking indexes)
-        // For now, we'll check UNIQUE separately if needed
-        
-        return false
+        return hasDefault !== existingHasDefault
     }
-    
-    private async recreateTable(tableName: string, table: AnyTable): Promise<void> {
-        const tempTableName = `${tableName}_new_${Date.now()}`
-        
-        // Create new table with updated schema
-        const columnsSql = Object.values(table._.columns)
-            .map((col) => this.buildColumnDefinition(col))
-            .join(', ')
-        await this.db.execute(`CREATE TABLE ${tempTableName} (${columnsSql})`)
-        
-        // Copy data from old table (only plain columns that exist in both; generated ones can't be written)
-        const oldColumns = await this.db.select<Array<{ name: string }>>(`PRAGMA table_info('${tableName}')`)
-        const oldColumnNames = oldColumns.map(c => c.name)
-        const newColumnNames = Object.values(table._.columns).filter((c) => !c.options.generated).map((c) => c._.name)
-        const commonColumns = oldColumnNames.filter(name => newColumnNames.includes(name))
-        
-        if (commonColumns.length > 0) {
-            const columnsList = commonColumns.join(', ')
-            await this.db.execute(
-                `INSERT INTO ${tempTableName} (${columnsList}) SELECT ${columnsList} FROM ${tableName}`
+
+    /**
+     * Rebuild a table SQLite can't ALTER: create `__new_<name>`, copy rows, drop the old table, rename, recreate indexes.
+     * With foreign keys on, DROP TABLE runs an implicit DELETE that fires ON DELETE actions in referencing tables,
+     * so when other tables reference this one the swap runs on a pinned connection with foreign keys off.
+     */
+    private async rebuildTable(table: AnyTable): Promise<void> {
+        const name = table._.name
+        const tmp = `__new_${name}`
+        const oldColumns = await this.db.select<{ name: string }[]>(`SELECT name FROM pragma_table_info(?)`, [name])
+        const writable = new Set(Object.values(table._.columns).filter((c) => !c.options.generated).map((c) => c._.name))
+        const common = oldColumns.filter((c) => writable.has(c.name)).map((c) => q(c.name)).join(', ')
+        const prepare = [
+            `DROP TABLE IF EXISTS ${q(tmp)}`,
+            this.createTableSql(table, tmp),
+            ...(common ? [`INSERT INTO ${q(tmp)} (${common}) SELECT ${common} FROM ${q(name)}`] : []),
+        ]
+        const swap = [
+            `DROP TABLE ${q(name)}`,
+            `ALTER TABLE ${q(tmp)} RENAME TO ${q(name)}`,
+            ...this.indexes(table).map((idx) => this.indexSql(table, idx)),
+        ]
+        const referencing = await this.db.select<{ name: string }[]>(
+            `SELECT DISTINCT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f
+             WHERE m.type = 'table' AND m.name != ? AND f."table" = ?`,
+            [name, name]
+        )
+
+        const referencingNames = referencing.map((r) => r.name)
+        // A self-reference makes the temporary copy a child of the old table too (its REFERENCES "<name>" clause)
+        const selfReferencing =
+            Object.values(table._.columns).some((c) => referencedColumn(c)?.table._.name === name) ||
+            table._.extra.some((e) => e.kind === 'foreignKey' && e.foreignColumns[0].__table!._.name === name)
+        if (selfReferencing) referencingNames.push(`${name} (self-reference)`)
+
+        if (referencingNames.length === 0) {
+            try {
+                for (const step of prepare) await this.db.execute(step)
+            } catch (e) {
+                await this.db.execute(`DROP TABLE IF EXISTS ${q(tmp)}`).catch(() => {})
+                throw e
+            }
+            for (const step of swap) await this.db.execute(step)
+            return
+        }
+
+        if (!this.db.acquire) {
+            throw new MigrationError(
+                `Table "${name}" must be rebuilt, but ${referencingNames.join(', ')} reference it. Dropping it with foreign keys on ` +
+                    `would cascade-delete or orphan their rows, and foreign keys can only be switched off on a pinned connection ` +
+                    `(@tauri-apps/plugin-sql pools connections). Provide acquire() on the database (see docs: Transactions) or ` +
+                    `migrate this table by hand. "${name}" was not changed.`
             )
         }
-        
-        // Drop old table and rename new table
-        await this.db.execute(`DROP TABLE ${tableName}`)
-        await this.db.execute(`ALTER TABLE ${tempTableName} RENAME TO ${tableName}`)
+        const conn = await this.db.acquire()
+        try {
+            const [{ foreign_keys }] = await conn.select<{ foreign_keys: number }[]>('PRAGMA foreign_keys')
+            await conn.execute('PRAGMA foreign_keys = OFF') // no effect inside a transaction, so before BEGIN
+            try {
+                await conn.execute('BEGIN')
+                try {
+                    for (const step of [...prepare, ...swap]) await conn.execute(step)
+                    for (const checked of [name, ...referencing.map((r) => r.name)]) {
+                        const violations = await conn.select<unknown[]>(`SELECT * FROM pragma_foreign_key_check(?)`, [checked])
+                        if (violations.length > 0) {
+                            throw new MigrationError(`Rebuilding "${name}" would leave ${violations.length} broken foreign key reference(s) in "${checked}"; rolled back`)
+                        }
+                    }
+                    await conn.execute('COMMIT')
+                } catch (e) {
+                    await conn.execute('ROLLBACK').catch(() => {})
+                    throw e
+                }
+            } finally {
+                if (foreign_keys) await conn.execute('PRAGMA foreign_keys = ON')
+            }
+        } finally {
+            await conn.release()
+        }
     }
 
     select<T extends AnyTable, C extends (keyof T['_']['columns'])[] | undefined = undefined>(
@@ -825,7 +930,9 @@ export class TauriORM {
             const cols = Object.values(tbl._.columns)
                 .map((c) => this.normalizeColumn(c))
                 .sort((a, b) => a.name.localeCompare(b.name))
-            return { table: tbl._.name, columns: cols }
+            // `extra` only when present, so signatures of existing schemas don't change
+            const extra = tbl._.extra.map((e) => (e.kind === 'index' ? this.indexSql(tbl, e) : this.constraintSql(e)))
+            return { table: tbl._.name, columns: cols, ...(extra.length > 0 && { extra }) }
         })
         entries.sort((a, b) => a.table.localeCompare(b.table))
         return JSON.stringify(entries)
@@ -864,24 +971,24 @@ export class TauriORM {
     }
 
     async dropTable(tableName: string): Promise<void> {
-        await this.db.execute(`DROP TABLE IF EXISTS ${tableName}`)
+        await this.db.execute(`DROP TABLE IF EXISTS ${q(tableName)}`)
     }
 
     async doesColumnExist(tableName: string, columnName: string): Promise<boolean> {
-        const result = await this.db.select<{ name: string }[]>(`PRAGMA table_xinfo('${tableName}')`)
+        const result = await this.db.select<{ name: string }[]>(`SELECT name FROM pragma_table_xinfo(?)`, [tableName])
         return result.some((col) => col.name === columnName)
     }
 
     async renameTable(from: string, to: string): Promise<void> {
-        await this.db.execute(`ALTER TABLE ${from} RENAME TO ${to}`)
+        await this.db.execute(`ALTER TABLE ${q(from)} RENAME TO ${q(to)}`)
     }
 
     async dropColumn(tableName: string, columnName: string): Promise<void> {
-        await this.db.execute(`ALTER TABLE ${tableName} DROP COLUMN ${columnName}`)
+        await this.db.execute(`ALTER TABLE ${q(tableName)} DROP COLUMN ${q(columnName)}`)
     }
 
     async renameColumn(tableName: string, from: string, to: string): Promise<void> {
-        await this.db.execute(`ALTER TABLE ${tableName} RENAME COLUMN ${from} TO ${to}`)
+        await this.db.execute(`ALTER TABLE ${q(tableName)} RENAME COLUMN ${q(from)} TO ${q(to)}`)
     }
 }
 

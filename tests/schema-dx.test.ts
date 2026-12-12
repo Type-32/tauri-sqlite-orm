@@ -94,13 +94,15 @@ describe('DDL and runtime behavior', () => {
 
     test('named unique constraint is enforced', async () => {
         const [row] = await db.select<{ sql: string }[]>(`SELECT sql FROM sqlite_master WHERE name = 'books'`)
-        expect(row.sql).toContain('CONSTRAINT uq_books_title UNIQUE')
+        expect(row.sql).toContain('CONSTRAINT "uq_books_title" UNIQUE')
         await expect(orm.insert(books).values({ authorId, title: 'dune' }).execute()).rejects.toThrow(/UNIQUE/)
     })
 
     test('migration diff is stable for generated columns and sql defaults', async () => {
         const check = await orm.checkMigration()
-        expect(check.changes).toEqual({ tablesToCreate: [], tablesToRecreate: [], tablesToDrop: [], columnsToAdd: [] })
+        expect(check.changes).toEqual({
+            tablesToCreate: [], tablesToRecreate: [], tablesToDrop: [], columnsToAdd: [], indexesToCreate: [], indexesToDrop: [],
+        })
     })
 
     test('a virtual generated column is added with ALTER TABLE, keeping rows', async () => {
@@ -114,15 +116,18 @@ describe('DDL and runtime behavior', () => {
         expect((await orm2.select(books2).first())!.titleLower).toBe('dune')
     })
 
-    test('bound values in schema SQL are rejected', async () => {
-        const t = sqliteTable('bad_default', { n: integer().default(sql`(${5} * 2)`) })
-        await expect(new TauriORM(db, { t }).migrate()).rejects.toThrow(MigrationError)
+    test('values and columns interpolated into schema SQL are inlined', async () => {
+        const t = sqliteTable('inlined_default', {
+            n: integer().default(sql`(${5} * 2)`),
+            s: text().default(sql`(${"it's"})`),
+        })
+        const ormT = new TauriORM(db, { t })
+        await ormT.migrate()
+        await ormT.insert(t).values({}).execute()
+        expect(await ormT.select(t).first()).toEqual({ n: 10, s: "it's" })
 
-        const ok = sqliteTable('lit_default', { n: integer().default(sql`(${sql.lit(5)} * 2)`) })
-        const ormOk = new TauriORM(db, { ok })
-        await ormOk.migrate()
-        await ormOk.insert(ok).values({}).execute()
-        expect((await ormOk.select(ok).first())!.n).toBe(10)
+        const bad = sqliteTable('bad_default', { n: integer().default(sql`(${[1, 2]})`) })
+        await expect(new TauriORM(db, { bad }).migrate()).rejects.toThrow(MigrationError)
     })
 })
 
