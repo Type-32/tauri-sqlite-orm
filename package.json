@@ -17,11 +17,11 @@
     "scripts": {
         "build": "tsdown src/index.ts --format esm,cjs --dts",
         "dev": "tsdown src/index.ts --format esm,cjs --dts --watch",
-        "test": "pnpm test",
-        "release:minor": "pnpm run build && pnpm version minor --no-git-checks && pnpm publish --no-git-checks",
-        "release:prerelease": "pnpm run build && pnpm version prerelease && pnpm publish",
-        "release:patch": "pnpm run build && pnpm version patch && pnpm publish",
-        "update-deps": "pnpm update --latest && pnpm add typescript@6.0.3 && pnpm approve-builds --all"
+        "test": "bun test",
+        "release:minor": "bun run build && npm version minor --no-git-checks && bun publish",
+        "release:prerelease": "bun run build && npm version prerelease && bun publish",
+        "release:patch": "bun run build && npm version patch && bun publish",
+        "update-deps": "bun update --latest && bun add -d --exact typescript@6.0.3 && bun pm trust --all"
     },
     "keywords": [
         "tauri",
@@ -32,12 +32,12 @@
     "author": "Type-32",
     "license": "MIT",
     "devDependencies": {
-        "@types/node": "^26.6.3",
-        "tsdown": "0.22.14",
-        "typescript": "^6.0.3"
+        "@types/node": "^26.6.12",
+        "tsdown": "0.23.10",
+        "typescript": "6.0.3"
     },
     "dependencies": {
-        "@tauri-apps/plugin-sql": "^2.5.0",
-        "kysely": "^0.29.6"
+        "@tauri-apps/plugin-sql": "^2.7.0",
+        "kysely": "^0.29.9"
     }
 }
