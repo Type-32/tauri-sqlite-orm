@@ -70,6 +70,25 @@ export class ColumnNotFoundError extends TauriORMError {
     }
 }
 
+export class TransactionNotSupportedError extends TauriORMError {
+    constructor(operation: 'transaction' | 'batch') {
+        super(
+            operation === 'transaction'
+                ? 'orm.transaction() needs a database with acquire() (a pinned connection). @tauri-apps/plugin-sql pools connections, ' +
+                  'so BEGIN/COMMIT sent as separate calls are not atomic. Use orm.batch() with a batch() hook, or provide acquire(). See docs: Transactions.'
+                : 'orm.batch() needs a database with a batch() hook that runs statements in one transaction. See docs: Transactions.'
+        );
+        this.name = 'TransactionNotSupportedError';
+    }
+}
+
+export class TransactionRollbackError extends TauriORMError {
+    constructor() {
+        super('Transaction rolled back');
+        this.name = 'TransactionRollbackError';
+    }
+}
+
 export class TableNotFoundError extends TauriORMError {
     constructor(tableName: string) {
         super(`Table "${tableName}" not found in schema`);

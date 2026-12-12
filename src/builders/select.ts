@@ -107,17 +107,15 @@ export class SelectQueryBuilder<
         return this
     }
 
-    orderBy(
-        column: AnySQLiteColumn | Expression<any>,
-        direction: 'asc' | 'desc' = 'asc'
-    ): this {
+    /** `orderBy(column, 'desc')` or `orderBy(desc(column))`; an expression keeps its own direction unless one is passed. */
+    orderBy(column: AnySQLiteColumn | Expression<any>, direction?: 'asc' | 'desc'): this {
         if ('toOperationNode' in column) {
-            this._builder = this._builder.orderBy(column as Expression<any>, direction)
+            this._builder = direction
+                ? this._builder.orderBy(column, direction)
+                : this._builder.orderBy(column)
         } else {
-            this._builder = this._builder.orderBy(
-                sql.ref((column as AnySQLiteColumn)._.name),
-                direction
-            )
+            const table = column.__table?._.name ?? this._table._.name
+            this._builder = this._builder.orderBy(sql.ref(`${table}.${column._.name}`), direction ?? 'asc')
         }
         return this
     }

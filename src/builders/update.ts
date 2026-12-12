@@ -111,12 +111,17 @@ export class UpdateQueryBuilder<T extends AnyTable> {
         return setMap
     }
 
-    async execute(): Promise<
-        T extends AnyTable ? (InferSelectModel<T> & Record<string, any>)[] : never
-    > {
+    /** @internal Throws unless `.where()` or `.allowGlobalOperation()` was called; shared by execute() and orm.batch(). */
+    assertWhereClause(): void {
         if (!this._hasWhereClause && !this._allowGlobal) {
             throw new MissingWhereClauseError('UPDATE', this._table._.name)
         }
+    }
+
+    async execute(): Promise<
+        T extends AnyTable ? (InferSelectModel<T> & Record<string, any>)[] : never
+    > {
+        this.assertWhereClause()
 
         const setMap = this.buildSetClause()
         let builder = this._builder.set(setMap)

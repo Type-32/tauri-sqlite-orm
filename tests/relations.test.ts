@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
-import { eq, inArray, exists, sqliteTable, integer, text, defineRelations, TauriORM } from '../src/index'
+import { eq, gt, like, desc, sql, inArray, exists, sqliteTable, integer, text, defineRelations, TauriORM } from '../src/index'
 import { subquery } from '../src/subquery'
 import { MockDatabase, removeDb } from './helpers/mock-db'
 import { createOrm, users, posts, tags, postTags } from './helpers/schema'
@@ -314,5 +314,32 @@ describe('Manual leftJoin()', () => {
             .all()
 
         expect(rows.length).toBeGreaterThan(0)
+    })
+
+    test('operator alias argument targets the joined alias', async () => {
+        const rows = await orm.select(users)
+            .innerJoin(posts, sql`${sql.ref('p.user_id')} = ${sql.ref('users.id')}`, 'p')
+            .where(like(posts._.columns.title, 'Alice%', 'p'))
+            .all()
+
+        // Alice has 2 posts; Bob's post is filtered out by the aliased LIKE
+        expect(rows.length).toBe(2)
+    })
+})
+
+describe('Column qualification', () => {
+    test('where on a column shared with an included table is not ambiguous', async () => {
+        const rows = await orm.select(users)
+            .include({ posts: true })
+            .where(gt(users._.columns.id, aliceId))
+            .all()
+
+        expect(rows.map((r) => r.id)).toEqual([bobId])
+    })
+
+    test('orderBy(desc(column)) sorts descending', async () => {
+        const rows = await orm.select(users).orderBy(desc(users._.columns.id)).all()
+
+        expect(rows.map((r) => r.id)).toEqual([bobId, aliceId])
     })
 })

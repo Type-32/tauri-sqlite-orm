@@ -1,5 +1,5 @@
 import { Database as BunDatabase } from 'bun:sqlite'
-import { DatabaseLike } from '../../src/dialect'
+import { BatchStatement, DatabaseLike, PinnedConnection } from '../../src/dialect'
 import { unlinkSync, existsSync } from 'node:fs'
 
 /**
@@ -45,6 +45,20 @@ export class MockDatabase implements DatabaseLike {
             lastInsertId: Number(result.lastInsertRowid),
             rowsAffected: result.changes,
         }
+    }
+
+    /** Single bun:sqlite connection, so every call is already pinned. */
+    async acquire(): Promise<PinnedConnection> {
+        return { select: (q, p) => this.select(q, p), execute: (q, p) => this.execute(q, p), release: async () => {} }
+    }
+
+    async batch(statements: BatchStatement[]): Promise<{ rowsAffected: number; lastInsertId?: number }[]> {
+        return this._db.transaction(() =>
+            statements.map(({ query, bindValues }) => {
+                const result = this._db.prepare(toQuestionMarks(query)).run(...(bindValues as any[]))
+                return { rowsAffected: result.changes, lastInsertId: Number(result.lastInsertRowid) }
+            })
+        )()
     }
 
     close(): void {

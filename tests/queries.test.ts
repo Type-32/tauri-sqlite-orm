@@ -5,10 +5,10 @@ import {
     like, ilike, startsWith, endsWith, contains,
     isNull, isNotNull,
     inArray, notIn, between,
+    TauriORM, TransactionNotSupportedError, TransactionRollbackError, MissingWhereClauseError,
 } from '../src/index'
 import { MockDatabase, removeDb } from './helpers/mock-db'
 import { createOrm, users, posts, postTags } from './helpers/schema'
-import type { TauriORM } from '../src/index'
 
 const DB_PATH = 'queries-test.db'
 
@@ -590,6 +590,73 @@ describe('transaction()', () => {
 
         const after = await orm.select(users).where(eq(users._.columns.email, 'bob@example.com')).first()
         expect(after!.name).toBe(before!.name)
+    })
+
+    const nameOf = async (email: string) =>
+        (await orm.select(users).where(eq(users._.columns.email, email)).first())!.name
+
+    test('tx.rollback() discards writes and rejects with TransactionRollbackError', async () => {
+        const result = orm.transaction(async (tx) => {
+            await tx.update(users).set({ name: 'Gone' }).where(eq(users._.columns.email, 'alice@example.com')).execute()
+            tx.rollback()
+        })
+
+        await expect(result).rejects.toBeInstanceOf(TransactionRollbackError)
+        expect(await nameOf('alice@example.com')).toBe('Alice')
+    })
+
+    test('failed nested transaction rolls back to its savepoint only', async () => {
+        await orm.transaction(async (tx) => {
+            await tx.update(users).set({ name: 'Outer' }).where(eq(users._.columns.email, 'alice@example.com')).execute()
+            await tx.transaction(async (inner) => {
+                await inner.update(users).set({ name: 'Inner' }).where(eq(users._.columns.email, 'bob@example.com')).execute()
+                throw new Error('inner fails')
+            }).catch(() => {})
+        })
+
+        expect(await nameOf('alice@example.com')).toBe('Outer')
+        expect(await nameOf('bob@example.com')).toBe('Bob')
+    })
+
+    test('without acquire() (stock plugin-sql) it throws before sending any SQL', async () => {
+        const sent: string[] = []
+        const pooled = new TauriORM({
+            select: async (q) => { sent.push(q); return [] as any },
+            execute: async (q) => { sent.push(q); return { rowsAffected: 0 } },
+        })
+
+        await expect(pooled.transaction(async () => {})).rejects.toBeInstanceOf(TransactionNotSupportedError)
+        await expect(pooled.batch([])).rejects.toBeInstanceOf(TransactionNotSupportedError)
+        expect(sent).toEqual([])
+    })
+})
+
+describe('batch()', () => {
+    beforeEach(seedUsers)
+
+    test('applies all statements', async () => {
+        const results = await orm.batch([
+            orm.update(users).set({ name: 'A2' }).where(eq(users._.columns.email, 'alice@example.com')),
+            orm.delete(users).where(eq(users._.columns.email, 'eve@example.com')),
+        ])
+
+        expect(results.map((r) => r.rowsAffected)).toEqual([1, 1])
+        expect(await orm.select(users).count()).toBe(4)
+    })
+
+    test('is all-or-nothing when a statement fails', async () => {
+        const failing = orm.batch([
+            orm.update(users).set({ name: 'Never' }).where(eq(users._.columns.email, 'alice@example.com')),
+            orm.insert(users).values({ name: 'Dup', email: 'bob@example.com', isActive: true, role: 'user' }),
+        ])
+
+        await expect(failing).rejects.toThrow(/UNIQUE/)
+        expect((await orm.select(users).where(eq(users._.columns.email, 'alice@example.com')).first())!.name).toBe('Alice')
+    })
+
+    test('keeps the missing-WHERE guard', async () => {
+        await expect(orm.batch([orm.delete(users)])).rejects.toBeInstanceOf(MissingWhereClauseError)
+        expect(await orm.select(users).count()).toBe(5)
     })
 })
 

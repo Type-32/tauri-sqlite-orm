@@ -1,5 +1,6 @@
-import { Expression, Kysely, sql as kyselySql, SqlBool } from 'kysely'
-import { DatabaseLike, TauriDialect } from './dialect'
+import { Expression, Kysely, SqlBool } from 'kysely'
+import { DatabaseLike, PinnedConnection, TauriDialect } from './dialect'
+import { TransactionNotSupportedError, TransactionRollbackError } from './errors'
 import {
     SelectQueryBuilder,
     InsertQueryBuilder,
@@ -132,11 +133,6 @@ export class SQLiteColumn<
         return this as any
     }
 
-    as(alias: string): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType> {
-        // This is a placeholder for alias functionality
-        return this
-    }
-
     /**
      * Chain a junction column for many-to-many relations (Drizzle v2 style):
      * `r.users.id.through(r.usersToGroups.userId)`.
@@ -227,16 +223,12 @@ export type SQLCondition = Expression<SqlBool>
 export type SQLAggregate<T = number> = Expression<T>
 export type SQLSubquery = Expression<any>
 
-export const asc = (column: AnySQLiteColumn): Expression<any> =>
-    kyselySql`${kyselySql.ref(column._.name)} ASC`
-
-export const desc = (column: AnySQLiteColumn): Expression<any> =>
-    kyselySql`${kyselySql.ref(column._.name)} DESC`
-
 // Main ORM Class
 export class TauriORM {
     private tables: Map<string, AnyTable> = new Map()
     private kysely: Kysely<any>
+    /** 0 on the root instance; n inside the n-th nested transaction callback. */
+    private txDepth = 0
 
     constructor(
         private db: DatabaseLike,
@@ -635,20 +627,70 @@ export class TauriORM {
         }
     }
 
-    async transaction<T>(callback: (tx: TauriORM) => Promise<T>): Promise<T> {
-        await this.db.execute('BEGIN')
+    /**
+     * Run `callback` in a transaction on one pinned connection; use only `tx` inside it.
+     * Commits on success, rolls back and rethrows on error. Nested `tx.transaction()` uses savepoints.
+     * Requires `db.acquire()`; throws `TransactionNotSupportedError` on a stock plugin-sql Database.
+     */
+    async transaction<T>(
+        callback: (tx: TauriORM) => Promise<T>,
+        options?: { behavior?: 'deferred' | 'immediate' | 'exclusive' }
+    ): Promise<T> {
+        if (this.txDepth > 0) {
+            const savepoint = `sp_${this.txDepth}`
+            return this.runInTx(this.db, `SAVEPOINT ${savepoint}`, `RELEASE ${savepoint}`, [`ROLLBACK TO ${savepoint}`, `RELEASE ${savepoint}`], callback)
+        }
+        if (!this.db.acquire) throw new TransactionNotSupportedError('transaction')
+        const conn = await this.db.acquire()
         try {
-            const result = await callback(this)
-            await this.db.execute('COMMIT')
+            const begin = options?.behavior ? `BEGIN ${options.behavior.toUpperCase()}` : 'BEGIN'
+            return await this.runInTx(conn, begin, 'COMMIT', ['ROLLBACK'], callback)
+        } finally {
+            await conn.release()
+        }
+    }
+
+    private async runInTx<T>(
+        conn: PinnedConnection | DatabaseLike,
+        begin: string,
+        commit: string,
+        rollback: string[],
+        callback: (tx: TauriORM) => Promise<T>
+    ): Promise<T> {
+        await conn.execute(begin)
+        const tx = new TauriORM(conn, Object.fromEntries(this.tables))
+        tx.txDepth = this.txDepth + 1
+        try {
+            const result = await callback(tx)
+            await conn.execute(commit)
             return result
         } catch (e) {
-            await this.db.execute('ROLLBACK')
+            // Keep the original error; SQLite may already have rolled back (e.g. SQLITE_FULL), making ROLLBACK fail.
+            for (const stmt of rollback) await conn.execute(stmt).catch(() => {})
             throw e
         }
     }
 
+    /** Abort the current transaction: throws `TransactionRollbackError`, which `transaction()` rolls back and rethrows. */
     rollback(): never {
-        throw new Error('Transaction rolled back')
+        throw new TransactionRollbackError()
+    }
+
+    /**
+     * Run write queries atomically in one call (all or nothing). Requires a `db.batch()` hook,
+     * e.g. a Rust command wrapping the statements in `pool.begin()`; see docs: Transactions.
+     * Returns `{ rowsAffected, lastInsertId }` per query; RETURNING rows are not returned.
+     */
+    async batch(
+        queries: Array<InsertQueryBuilder<any> | UpdateQueryBuilder<any> | DeleteQueryBuilder<any>>
+    ): Promise<{ rowsAffected: number; lastInsertId?: number }[]> {
+        if (!this.db.batch) throw new TransactionNotSupportedError('batch')
+        const statements = queries.map((q) => {
+            if (!(q instanceof InsertQueryBuilder)) q.assertWhereClause()
+            const { sql, params } = q.toSQL()
+            return { query: sql, bindValues: params }
+        })
+        return this.db.batch(statements)
     }
 
     // --- Schema detection / signature ---
@@ -777,9 +819,4 @@ export class TauriORM {
 // Helper functions
 export const getTableColumns = <T extends AnyTable>(table: T) => {
     return table._.columns
-}
-
-export const alias = <T extends AnyTable>(table: T, alias: string): Table<T['_']['columns'], T['_']['name']> => {
-    // This is a placeholder for alias functionality
-    return table as any
 }

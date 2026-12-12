@@ -27,6 +27,22 @@ export interface DatabaseLike {
         query: string,
         bindValues?: unknown[]
     ): Promise<{ rowsAffected: number; lastInsertId?: number }>
+    /**
+     * Pin one connection until `release()`. Required by `orm.transaction()`: stock plugin-sql
+     * sends every call to any idle pooled connection, so BEGIN/COMMIT cannot span calls.
+     */
+    acquire?(): Promise<PinnedConnection>
+    /** Run all statements atomically on one connection (e.g. a Rust command using `pool.begin()`). Required by `orm.batch()`. */
+    batch?(statements: BatchStatement[]): Promise<{ rowsAffected: number; lastInsertId?: number }[]>
+}
+
+export interface PinnedConnection extends Pick<DatabaseLike, 'select' | 'execute'> {
+    release(): Promise<void>
+}
+
+export interface BatchStatement {
+    query: string
+    bindValues: unknown[]
 }
 
 /**
