@@ -1,6 +1,7 @@
 import { Expression, isExpression, sql, SqlBool } from 'kysely'
 import { AnySQLiteColumn } from './types'
 import { columnRef, isColumn, serializeValue } from './serialization'
+import { QueryBuilderError } from './errors'
 
 export type Condition = Expression<SqlBool>
 
@@ -17,12 +18,17 @@ const ref = (operand: Operand, tableAlias?: string) => (isExpression(operand) ? 
  * Right side: another column or expression as is, else a bound parameter serialized like the left column
  * (`eq(posts.userId, users.id)`, `eq(users.createdAt, someDate)`).
  */
-const val = (operand: Operand, value: unknown) =>
-    isColumn(value)
+const val = (operand: Operand, value: unknown) => {
+    // Usually a missing input (`eq(users.id, params.id)`); binding it would silently match nothing
+    if (value === undefined) {
+        throw new QueryBuilderError('A column was compared to undefined: pass a value or null, or leave the condition out (where(undefined) is ignored)')
+    }
+    return isColumn(value)
         ? columnRef(value)
         : isExpression(value)
           ? value
           : sql.val(isExpression(operand) ? value : serializeValue(value, operand))
+}
 
 export const asc = (column: Operand, tableAlias?: string): Expression<any> =>
     sql`${ref(column, tableAlias)} ASC`
@@ -30,22 +36,30 @@ export const asc = (column: Operand, tableAlias?: string): Expression<any> =>
 export const desc = (column: Operand, tableAlias?: string): Expression<any> =>
     sql`${ref(column, tableAlias)} DESC`
 
+/** `eq(col, null)` is `IS NULL` (as in object filters); SQL's `= NULL` never matches. */
 export const eq = <T>(column: Operand, value: T, tableAlias?: string): Condition =>
-    sql<SqlBool>`${ref(column, tableAlias)} = ${val(column, value)}`
+    value === null ? isNull(column, tableAlias) : sql<SqlBool>`${ref(column, tableAlias)} = ${val(column, value)}`
 
+/** `ne(col, null)` is `IS NOT NULL`. */
 export const ne = <T>(column: Operand, value: T, tableAlias?: string): Condition =>
-    sql<SqlBool>`${ref(column, tableAlias)} != ${val(column, value)}`
+    value === null ? isNotNull(column, tableAlias) : sql<SqlBool>`${ref(column, tableAlias)} != ${val(column, value)}`
 
-export const and = (...conditions: Condition[]): Condition => {
-    if (conditions.length === 0) return sql<SqlBool>`1 = 1`
-    if (conditions.length === 1) return conditions[0]
-    return sql<SqlBool>`(${sql.join(conditions.map(c => sql`(${c})`), sql` AND `)})`
+/**
+ * AND; `undefined` entries are skipped, for optional filters: `and(name ? eq(users.name, name) : undefined, …)`.
+ * Nothing left gives `undefined`, which where() ignores (update/delete then still require a where clause).
+ */
+export const and = (...conditions: (Condition | undefined)[]): Condition | undefined => {
+    const present = conditions.filter((c): c is Condition => c !== undefined)
+    if (present.length <= 1) return present[0]
+    return sql<SqlBool>`(${sql.join(present.map((c) => sql`(${c})`), sql` AND `)})`
 }
 
-export const or = (...conditions: Condition[]): Condition => {
-    if (conditions.length === 0) return sql<SqlBool>`1 = 1`
-    if (conditions.length === 1) return conditions[0]
-    return sql<SqlBool>`(${sql.join(conditions.map(c => sql`(${c})`), sql` OR `)})`
+/** OR; `undefined` entries are skipped. Nothing left matches no rows, like inArray(col, []). */
+export const or = (...conditions: (Condition | undefined)[]): Condition => {
+    const present = conditions.filter((c): c is Condition => c !== undefined)
+    if (present.length === 0) return sql<SqlBool>`1 = 0`
+    if (present.length === 1) return present[0]
+    return sql<SqlBool>`(${sql.join(present.map((c) => sql`(${c})`), sql` OR `)})`
 }
 
 export const not = (condition: Condition): Condition =>

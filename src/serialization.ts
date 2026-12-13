@@ -5,7 +5,7 @@
 import { sql } from 'kysely'
 import type { AnySQLiteColumn, AnyTable } from './types'
 import { Placeholder } from './placeholder'
-import { QueryBuilderError } from './errors'
+import { QueryBuilderError, ValidationError } from './errors'
 
 /**
  * A query parameter resolved when the query runs (not when it's built): a placeholder bound to the column it's
@@ -27,15 +27,30 @@ export const isColumn = (value: unknown): value is AnySQLiteColumn =>
 export const isTable = (value: unknown): value is AnyTable =>
     typeof value === 'object' && value !== null && '_' in value && typeof value._ === 'object' && value._ !== null && 'columns' in value._
 
-/** `"table"."column"`, qualified by `tableAlias` or the column's own table (an `alias()` table's name is the alias). */
+/**
+ * `"table"."column"`, qualified by `tableAlias` or the column's own table (an `alias()` table's name is the alias).
+ * Built with sql.id, not sql.ref, which would split a column name containing a dot.
+ */
 export const columnRef = (column: AnySQLiteColumn, tableAlias?: string) => {
     const table = tableAlias ?? column.__table?._.name
-    return sql.ref(table ? `${table}.${column._.name}` : column._.name)
+    return table ? sql.id(table, column._.name) : sql.id(column._.name)
 }
 
 function placeholderValue(values: Record<string, unknown>, name: string): unknown {
     if (!(name in values)) throw new QueryBuilderError(`No value for placeholder "${name}"; pass it to execute()`)
     return values[name]
+}
+
+/**
+ * A limit/offset: must be a non-negative integer (SQLite reads a negative limit as "no limit"). Checked now, or for a
+ * placeholder when its value is bound.
+ */
+export function rowCount(method: 'limit' | 'offset', value: number | Placeholder): number | DeferredParam {
+    if (value instanceof Placeholder) {
+        return new DeferredParam((values) => rowCount(method, placeholderValue(values, value.name) as number), value)
+    }
+    if (!(Number.isInteger(value) && value >= 0)) throw new QueryBuilderError(`${method}() needs a non-negative integer, got ${value}`)
+    return value
 }
 
 /** Resolve placeholders and deferred values in compiled parameters. */
@@ -77,11 +92,12 @@ export function serializeValue(value: any, column: AnySQLiteColumn): any {
     // INTEGER type
     if (dataType === 'INTEGER') {
         if (mode === 'timestamp' || mode === 'timestamp_ms') {
-            // Convert Date to timestamp
-            if (value instanceof Date) {
-                return mode === 'timestamp_ms' ? value.getTime() : Math.floor(value.getTime() / 1000)
+            // Numbers and digit strings are epoch values already; other strings are dates (ISO strings from JSON)
+            const date = value instanceof Date ? value : typeof value === 'string' && !/^-?\d+$/.test(value.trim()) ? new Date(value) : undefined
+            if (date) {
+                if (isNaN(date.getTime())) throw new ValidationError(`Invalid date for column "${column._.name}": ${String(value)}`)
+                return mode === 'timestamp_ms' ? date.getTime() : Math.floor(date.getTime() / 1000)
             }
-            // If already a number, pass through
             return typeof value === 'number' ? value : parseInt(String(value), 10)
         }
         if (mode === 'boolean') {

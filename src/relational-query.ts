@@ -8,6 +8,7 @@
 import { sql, type Expression } from 'kysely'
 import type { AnyTable, InferSelectModel, RelationConfig } from './types'
 import { primaryKeyColumnKeys, selectedColumnKeys, type IncludeSpec, type RelationalSelect } from './builders/relational-select'
+import { rowCount } from './serialization'
 import { columnRefs, compileFilter, type ColumnRefs, type SQLFilter } from './filters'
 import type { RelationsValue } from './relations-v2'
 import type { ApplyColumns, GetRelationsForTable, InferRelationFields, RelationsByTable, WithShape } from './relational-types'
@@ -126,11 +127,17 @@ function postProcess(rows: Row[], table: AnyTable, spec: Record<string, unknown>
         if (typeof relSpec !== 'object' || relSpec === null) continue
         const relation = relationsOf(table)[relName]
         if (!relation) continue
-        const { orderBy, limit, offset, with: nested } = relSpec as AnyRelationWith
+        const { orderBy, limit, offset, with: nested, columns } = relSpec as AnyRelationWith
+        // Relation pagination is applied with Array.slice, where a negative limit would drop rows from the end
+        if (limit !== undefined) rowCount('limit', limit)
+        if (offset !== undefined) rowCount('offset', offset)
         for (const row of rows) {
             const value = row[relName]
             if (relation.type === 'one') {
-                if (value && typeof value === 'object') postProcess([value as Row], relation.foreignTable, nested, relationsOf)
+                if (value && typeof value === 'object') {
+                    postProcess([value as Row], relation.foreignTable, nested, relationsOf)
+                    keepSelected([value as Row], relation.foreignTable, columns, nested)
+                }
                 continue
             }
             let items = (Array.isArray(value) ? value : []) as Row[]
@@ -149,16 +156,23 @@ function postProcess(rows: Row[], table: AnyTable, spec: Record<string, unknown>
                 items = items.slice(start, limit !== undefined ? start + limit : undefined)
             }
             postProcess(items, relation.foreignTable, nested, relationsOf)
+            // After sorting, which may use columns that weren't selected
+            keepSelected(items, relation.foreignTable, columns, nested)
             row[relName] = items
         }
     }
 }
 
 function buildQuery(newSelect: NewSelect, table: AnyTable, config: AnyFindConfig, relationsOf: RelationsLookup): RelationalSelect<AnyTable> {
+    if (config.limit !== undefined) rowCount('limit', config.limit)
+    if (config.offset !== undefined) rowCount('offset', config.offset)
     const requested = selectedColumnKeys(table, config.columns)
     const hasWith = Object.values(config.with ?? {}).some(Boolean)
-    // Relation rows are grouped by the root's primary key, so select it even when not requested
-    const selected = hasWith ? [...new Set([...requested, ...primaryKeyColumnKeys(table)])] : requested
+    // Relation rows are grouped by the root's primary key, and joins need the root's join columns (the root may be a
+    // subquery of only the selected columns): select both even when not requested; finish() drops them again
+    const selected = hasWith
+        ? [...new Set([...requested, ...primaryKeyColumnKeys(table), ...joinColumnKeys(table, config.with!, relationsOf)])]
+        : requested
     let builder = newSelect(table, selected.length === Object.keys(table._.columns).length ? undefined : selected)
 
     if (config.where) builder = builder.where(compileFilter(config.where, table, table._.name, relationsOf))
@@ -190,13 +204,30 @@ function buildQuery(newSelect: NewSelect, table: AnyTable, config: AnyFindConfig
     return builder
 }
 
+/** Keys of `table`'s columns that the relations in `withSpec` join on. */
+function joinColumnKeys(table: AnyTable, withSpec: Record<string, unknown>, relationsOf: RelationsLookup): string[] {
+    const columns = Object.entries(withSpec).flatMap(([relName, spec]) => {
+        const relation = relationsOf(table)[relName]
+        if (!spec || !relation) return []
+        if (relation.fromJunction) return [relation.fromJunction.column]
+        return (relation.type === 'one' ? relation.fields : relation.references) ?? []
+    })
+    return Object.entries(table._.columns)
+        .filter(([, column]) => columns.includes(column))
+        .map(([key]) => key)
+}
+
 function finish(rows: Row[], table: AnyTable, config: AnyFindConfig, relationsOf: RelationsLookup): Row[] {
     postProcess(rows, table, config.with, relationsOf)
-    if (config.columns) {
-        const keep = new Set([...selectedColumnKeys(table, config.columns), ...Object.keys(config.extras ?? {}), ...Object.keys(config.with ?? {})])
-        for (const row of rows) for (const key of Object.keys(row)) if (!keep.has(key)) delete row[key]
-    }
+    keepSelected(rows, table, config.columns, config.with, config.extras)
     return rows
+}
+
+/** With a `columns` selection, drop the keys that were only fetched internally (primary keys for grouping). */
+function keepSelected(rows: Row[], table: AnyTable, columns: AnyFindConfig['columns'], withSpec?: object, extras?: object): void {
+    if (!columns) return
+    const keep = new Set([...selectedColumnKeys(table, columns), ...Object.keys(extras ?? {}), ...Object.keys(withSpec ?? {})])
+    for (const row of rows) for (const key of Object.keys(row)) if (!keep.has(key)) delete row[key]
 }
 
 /** Build `orm.query` for a schema. */

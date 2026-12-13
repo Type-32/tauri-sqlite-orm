@@ -73,7 +73,8 @@ export class RelationalSelect<TTable extends AnyTable> {
     private _includeRelations: IncludeSpec = {}
     private _hasLimit = false
     private _hasOffset = false
-    private _rootAlias = ''
+    /** SQL alias of each joined relation → its relation path from the root (`['posts', 'tags']`). */
+    private _aliasPaths = new Map<string, string[]>()
     /** Joins/extras are added to `_builder` once; toSQL() and execute() may both trigger it. */
     private _applied = false
     private _extras?: (rootAlias: string) => Record<string, Expression<unknown>>
@@ -95,9 +96,8 @@ export class RelationalSelect<TTable extends AnyTable> {
             ? columns.map((c) => table._.columns[c as string])
             : Object.values(table._.columns)
 
-        const colSelections = selected.map(
-            (col) => `${table._.name}.${col._.name} as "${table._.name}.${col._.name}"`
-        )
+        // sql.id quotes each part: a column name may contain a dot
+        const colSelections = selected.map((col) => sql.id(table._.name, col._.name).as(`${table._.name}.${col._.name}`))
         this._builder = creator.selectFrom(table._.name).select(colSelections as any)
     }
 
@@ -119,7 +119,7 @@ export class RelationalSelect<TTable extends AnyTable> {
                 continue
             }
             const table = by.__table?._.name ?? this._table._.name
-            this._builder = this._builder.orderBy(sql.ref(`${table}.${by._.name}`), direction ?? 'asc')
+            this._builder = this._builder.orderBy(sql.id(table, by._.name), direction ?? 'asc')
         }
     }
 
@@ -189,7 +189,7 @@ export class RelationalSelect<TTable extends AnyTable> {
                 (col) => `${this._table._.name}.${col._.name}`
             )
             const subSelect = selected.map((c) =>
-                sql.ref(`${this._table._.name}.${c._.name}`).as(c._.name)
+                sql.id(this._table._.name, c._.name).as(c._.name)
             )
             const subquery = this._builder.clearSelect().select(subSelect as any)
             this._builder = this.creator.selectFrom(subquery.as('_base'))
@@ -197,7 +197,7 @@ export class RelationalSelect<TTable extends AnyTable> {
                 const col = selected[i]
                 const outAlias = baseAliases[i]
                 this._builder = this._builder.select(
-                    sql.ref(`_base.${col._.name}`).as(outAlias)
+                    sql.id('_base', col._.name).as(outAlias)
                 )
             }
         }
@@ -206,6 +206,7 @@ export class RelationalSelect<TTable extends AnyTable> {
             parentTable: AnyTable,
             parentAlias: string,
             relations: Record<string, NestedInclude>,
+            parentPath: string[],
             depth: number = 0
         ) => {
             if (depth > 10) {
@@ -225,11 +226,15 @@ export class RelationalSelect<TTable extends AnyTable> {
                 }
 
                 const foreignTable = relation.foreignTable
-                const foreignAlias = `${parentAlias}_${relationName}`
-                const aliasedCols = resolveRelationColumns(foreignTable, include).map(
-                    (col) => `${foreignAlias}.${col._.name} as "${foreignAlias}.${col._.name}"`
+                // Numbered, not `${parent}_${relation}`: relation names may contain underscores, and
+                // `posts_tags` vs nested `posts` → `tags` would collide
+                const foreignAlias = `__rel${this._aliasPaths.size}`
+                const path = [...parentPath, relationName]
+                this._aliasPaths.set(foreignAlias, path)
+                const aliasedCols = resolveRelationColumns(foreignTable, include).map((col) =>
+                    sql.id(foreignAlias, col._.name).as(`${foreignAlias}.${col._.name}`)
                 )
-                const ref = (alias: string, col: AnySQLiteColumn) => sql.ref(`${alias}.${col._.name}`)
+                const ref = (alias: string, col: AnySQLiteColumn) => sql.id(alias, col._.name)
                 const equalities = (pairs: [Expression<unknown>, Expression<unknown>][]) =>
                     sql<SqlBool>`${sql.join(pairs.map(([a, b]) => sql`${a} = ${b}`), sql` AND `)}`
                 // Predefined relation filter and per-query `where` both go into the join to the foreign table
@@ -262,14 +267,13 @@ export class RelationalSelect<TTable extends AnyTable> {
                 }
 
                 if (typeof include === 'object' && include.with) {
-                    processRelations(foreignTable, foreignAlias, include.with, depth + 1)
+                    processRelations(foreignTable, foreignAlias, include.with, path, depth + 1)
                 }
             }
         }
 
         const rootAlias = needsSubquery ? '_base' : baseTableName
-        this._rootAlias = rootAlias
-        processRelations(this._table, rootAlias, this._includeRelations as any, 0)
+        processRelations(this._table, rootAlias, this._includeRelations as any, [], 0)
 
         if (this._extras) {
             for (const [key, expr] of Object.entries(this._extras(rootAlias))) {
@@ -317,11 +321,6 @@ export class RelationalSelect<TTable extends AnyTable> {
         if (mainTablePks.length === 0) return rawResults
 
         const groupedResults = new Map<string, any>()
-
-        const parseRelationPath = (tableAlias: string, baseAlias: string): string[] => {
-            if (!tableAlias.startsWith(baseAlias + '_')) return []
-            return tableAlias.slice(baseAlias.length + 1).split('_')
-        }
 
         const setNestedValue = (obj: any, path: string[], columnName: string, value: any) => {
             let cur = obj
@@ -384,10 +383,9 @@ export class RelationalSelect<TTable extends AnyTable> {
                     const column = this._table._.columns[tsName]
                     result[tsName] = column ? deserializeValue(value, column) : value
                 } else {
-                    // Skip junction table alias (used for through() many-to-many)
-                    if (tableAlias.endsWith('_jn')) continue
-                    const path = parseRelationPath(tableAlias, this._rootAlias || this._table._.name)
-                    if (path.length > 0) {
+                    // Junction tables (through()) are joined but never selected, so every alias here is a relation's
+                    const path = this._aliasPaths.get(tableAlias)
+                    if (path) {
                         const relationConfig = getNestedRelation(this._table, path)
                         const foreignTable = relationConfig?.foreignTable
                         const foreignDbToTs = foreignTable ? getDbNameToTsName(foreignTable) : {}

@@ -5,6 +5,9 @@ import {
 } from '../src/index'
 import { MockDatabase, removeDb } from './helpers/mock-db'
 
+/** Compile-time equality: `const _: Equal<A, B> = true` fails to typecheck when A and B differ. */
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+
 let defaultCalls = 0
 const people = sqliteTable('people', {
     id: integer().primaryKey({ autoIncrement: true }),
@@ -157,9 +160,27 @@ describe('joins and CTEs', () => {
     test('right, full and cross joins', async () => {
         await reset()
         await orm.insert(notes).values({ personId: await idOf('Ann'), body: 'hi' }).execute()
-        expect(await orm.select().from(notes).rightJoin(people, eq(notes.personId, people.id)).all()).toHaveLength(3)
-        expect(await orm.select().from(notes).fullJoin(people, eq(notes.personId, people.id)).all()).toHaveLength(3)
-        expect(await orm.select().from(people).crossJoin(customers).all()).toHaveLength(6)
+        const right = await orm.select().from(notes).rightJoin(people, eq(notes.personId, people.id)).orderBy(people.name).all()
+        const _right: Equal<(typeof right)[number], { notes: typeof notes.$inferSelect | null; people: typeof people.$inferSelect }> = true
+        // Joined rows are deserialized per column (vip is a boolean, not 0/1)
+        expect(right.map((r) => ({ person: r.people.name, vip: r.people.vip, note: r.notes?.body ?? null }))).toEqual([
+            { person: 'Ann', vip: false, note: 'hi' },
+            { person: 'Bob', vip: false, note: null },
+            { person: 'Cid', vip: false, note: null },
+        ])
+        expect(right[0].notes).toEqual({ id: expect.any(Number), personId: right[0].people.id, body: 'hi' })
+
+        const full = await orm.select({ body: notes.body, name: people.name }).from(notes).fullJoin(people, eq(notes.personId, people.id)).orderBy(people.name).all()
+        const _full: Equal<(typeof full)[number], { body: string | null; name: string | null }> = true
+        expect(full).toEqual([
+            { body: 'hi', name: 'Ann' },
+            { body: null, name: 'Bob' },
+            { body: null, name: 'Cid' },
+        ])
+
+        const cross = await orm.select().from(people).crossJoin(customers).orderBy(people.name).orderBy(customers.name).all()
+        const _cross: Equal<(typeof cross)[number], { people: typeof people.$inferSelect; customers: typeof customers.$inferSelect }> = true
+        expect(cross.map((r) => `${r.people.name}/${r.customers.name}`)).toEqual(['Ann/Bob', 'Ann/Dee', 'Bob/Bob', 'Bob/Dee', 'Cid/Bob', 'Cid/Dee'])
     })
 
     test('$with() attaches the CTE to select and delete', async () => {

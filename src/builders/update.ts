@@ -1,10 +1,10 @@
 import { Expression, Kysely, QueryCreator, QueryResult, sql } from 'kysely'
 import { AnySQLiteColumn, AnyTable, InferSelectModel, UpdateData } from '../types'
 import { MissingWhereClauseError, UpdateValidationError, ColumnNotFoundError, QueryBuilderError } from '../errors'
-import { DeferredParam, deserializeValue, displayParameters, serializeValue } from '../serialization'
-import { and, Condition } from '../operators'
+import { columnRef, DeferredParam, deserializeValue, displayParameters, rowCount, serializeValue } from '../serialization'
+import type { Condition } from '../operators'
 import type { Placeholder } from '../placeholder'
-import { assignmentValue } from './insert'
+import { assignmentValue, returningList } from './insert'
 import { runCompiled, type PlaceholderValues, type PreparedQuery } from './query-base'
 
 type UpdateResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, any>)[]
@@ -12,7 +12,7 @@ type UpdateResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, an
 /** ORDER BY item for UPDATE / DELETE: a column of the table, or an expression (`desc(posts.id)`). */
 export function orderByExpression(table: AnyTable, by: AnySQLiteColumn | Expression<unknown>, direction?: 'asc' | 'desc'): Expression<unknown> {
     if ('toOperationNode' in by) return direction ? sql`${by} ${sql.raw(direction.toUpperCase())}` : by
-    return sql`${sql.ref(`${by.__table?._.name ?? table._.name}.${by._.name}`)} ${sql.raw((direction ?? 'asc').toUpperCase())}`
+    return sql`${columnRef(by, by.__table?._.name ?? table._.name)} ${sql.raw((direction ?? 'asc').toUpperCase())}`
 }
 
 /**
@@ -26,13 +26,13 @@ export function applyFilters(
     table: AnyTable,
     conditions: Condition[],
     orderBy: Expression<unknown>[],
-    limit: number | Placeholder | undefined
+    limit: number | DeferredParam | undefined
 ): any {
-    if (limit === undefined) return conditions.length > 0 ? builder.where(and(...conditions)) : builder
-    let rows = creator.selectFrom(table._.name).select(sql.ref('rowid').as('rowid'))
-    if (conditions.length > 0) rows = rows.where(and(...conditions))
+    // Kysely ANDs repeated where() calls
+    if (limit === undefined) return conditions.reduce((b, c) => b.where(c), builder)
+    let rows = conditions.reduce((b, c) => b.where(c), creator.selectFrom(table._.name).select(sql.ref('rowid').as('rowid')))
     for (const expr of orderBy) rows = rows.orderBy(expr)
-    // A Placeholder limit stays a bound parameter until execute()
+    // A placeholder limit stays a bound parameter until execute()
     return builder.where('rowid', 'in', rows.limit(limit as number))
 }
 
@@ -44,7 +44,7 @@ export class UpdateQueryBuilder<T extends AnyTable> {
     private _allowGlobal = false
     private _from?: AnyTable
     private _orderBy: Expression<unknown>[] = []
-    private _limit?: number | Placeholder
+    private _limit?: number | DeferredParam
     private _incrementDecrementOps: Array<{
         column: string
         op: 'increment' | 'decrement'
@@ -66,8 +66,9 @@ export class UpdateQueryBuilder<T extends AnyTable> {
         return this
     }
 
-    where(condition: Condition): this {
-        this._conditions.push(condition)
+    /** Multiple calls are ANDed; `undefined` is ignored (the where-clause guard still applies). */
+    where(condition: Condition | undefined): this {
+        if (condition) this._conditions.push(condition)
         return this
     }
 
@@ -83,7 +84,7 @@ export class UpdateQueryBuilder<T extends AnyTable> {
     }
 
     limit(count: number | Placeholder): this {
-        this._limit = count
+        this._limit = rowCount('limit', count)
         return this
     }
 
@@ -178,7 +179,7 @@ export class UpdateQueryBuilder<T extends AnyTable> {
         if (this._from) builder = builder.from(this._from._.name)
         builder = applyFilters(builder, this.creator, this._table, this._conditions, this._orderBy, this._limit)
         if (this._returningColumns.length > 0) {
-            builder = builder.returning(this._returningColumns.map((k) => this._table._.columns[k as string]._.name))
+            builder = builder.returning(returningList(this._table, this._returningColumns as string[]))
         }
         return builder
     }
@@ -186,6 +187,14 @@ export class UpdateQueryBuilder<T extends AnyTable> {
     private mapResult(result: QueryResult<any>): UpdateResult<T> {
         if (this._returningColumns.length > 0) return this.mapReturningRows(result.rows) as UpdateResult<T>
         return [{ rowsAffected: Number(result.numAffectedRows ?? 0) }] as unknown as UpdateResult<T>
+    }
+
+    /** Awaiting the builder runs it, Drizzle style: `await db.update(users).set(…).where(…)`. */
+    then<R1 = UpdateResult<T>, R2 = never>(
+        onfulfilled?: ((value: UpdateResult<T>) => R1 | PromiseLike<R1>) | null,
+        onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+    ): Promise<R1 | R2> {
+        return this.execute().then(onfulfilled, onrejected)
     }
 
     async execute(): Promise<UpdateResult<T>> {

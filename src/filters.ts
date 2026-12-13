@@ -62,7 +62,7 @@ const OPERATOR_KEYS = new Set([
 /** Columns of `table` as `sql` refs qualified by `alias`. */
 export function columnRefs<T extends AnyTable>(table: T, alias: string): ColumnRefs<T> {
     const refs: Record<string, RawBuilder<unknown>> = {}
-    for (const [key, col] of Object.entries(table._.columns)) refs[key] = sql`${sql.ref(`${alias}.${col._.name}`)}`
+    for (const [key, col] of Object.entries(table._.columns)) refs[key] = sql`${sql.id(alias, col._.name)}`
     // Built from the same keys the mapped type ranges over; value types are only known statically.
     return refs as ColumnRefs<T>
 }
@@ -74,7 +74,7 @@ function isOperatorObject(v: unknown): v is ColumnOperators<unknown> {
 }
 
 function compileColumn(col: AnySQLiteColumn, value: unknown, alias: string): Condition {
-    const r = sql.ref(`${alias}.${col._.name}`)
+    const r = sql.id(alias, col._.name)
     const v = (x: unknown) => sql.val(serializeValue(x, col))
     if (value === null) return sql<SqlBool>`${r} IS NULL`
     if (!isOperatorObject(value)) return sql<SqlBool>`${r} = ${v(value)}`
@@ -113,12 +113,15 @@ function compileColumn(col: AnySQLiteColumn, value: unknown, alias: string): Con
             case 'startsWith': parts.push(sql<SqlBool>`${r} LIKE ${sql.val(`${operand}%`)}`); break
             case 'endsWith': parts.push(sql<SqlBool>`${r} LIKE ${sql.val(`%${operand}`)}`); break
             case 'OR': parts.push(or(...(operand as unknown[]).map((f) => compileColumn(col, f, alias)))); break
-            case 'AND': parts.push(and(...(operand as unknown[]).map((f) => compileColumn(col, f, alias)))); break
+            case 'AND': parts.push(all((operand as unknown[]).map((f) => compileColumn(col, f, alias)))); break
             case 'NOT': parts.push(not(compileColumn(col, operand, alias))); break
         }
     }
-    return and(...parts)
+    return all(parts)
 }
+
+/** AND of `parts`; an empty filter matches every row. */
+const all = (parts: Condition[]): Condition => and(...parts) ?? sql<SqlBool>`1 = 1`
 
 /** Correlated EXISTS subquery for a relation key; `subFilter === true` means "has any", `false` "has none". */
 function compileRelationFilter(
@@ -129,7 +132,7 @@ function compileRelationFilter(
     relationsOf: RelationsLookup
 ): Condition {
     const foreign = relation.foreignTable
-    const ref = (a: string, col: AnySQLiteColumn) => sql.ref(`${a}.${col._.name}`)
+    const ref = (a: string, col: AnySQLiteColumn) => sql.id(a, col._.name)
     const conditions: Condition[] = []
     if (typeof subFilter === 'object') conditions.push(compileFilter(subFilter, foreign, alias, relationsOf))
     if (relation.where) conditions.push(relation.where(alias))
@@ -138,7 +141,7 @@ function compileRelationFilter(
     if (relation.junctionTable && relation.fromJunction && relation.toJunction) {
         const jAlias = `${alias}_jn`
         const { fromJunction: fromJ, toJunction: toJ } = relation
-        const inner = and(sql<SqlBool>`${ref(alias, toJ.column)} = ${ref(jAlias, toJ.junctionColumn)}`, ...conditions)
+        const inner = all([sql<SqlBool>`${ref(alias, toJ.column)} = ${ref(jAlias, toJ.junctionColumn)}`, ...conditions])
         exists = sql<SqlBool>`EXISTS (SELECT 1 FROM ${sql.table(relation.junctionTable._.name)} AS ${sql.table(jAlias)} WHERE ${ref(jAlias, fromJ.junctionColumn)} = ${ref(parentAlias, fromJ.column)} AND EXISTS (SELECT 1 FROM ${sql.table(foreign._.name)} AS ${sql.table(alias)} WHERE ${inner}))`
     } else {
         const { fields, references } = relation
@@ -149,7 +152,7 @@ function compileRelationFilter(
                 ? sql<SqlBool>`${ref(alias, references[i])} = ${ref(parentAlias, field)}`
                 : sql<SqlBool>`${ref(alias, field)} = ${ref(parentAlias, references[i])}`
         )
-        exists = sql<SqlBool>`EXISTS (SELECT 1 FROM ${sql.table(foreign._.name)} AS ${sql.table(alias)} WHERE ${and(...join, ...conditions)})`
+        exists = sql<SqlBool>`EXISTS (SELECT 1 FROM ${sql.table(foreign._.name)} AS ${sql.table(alias)} WHERE ${all([...join, ...conditions])})`
     }
     return subFilter === false ? not(exists) : exists
 }
@@ -162,7 +165,7 @@ export function compileFilter<T extends AnyTable>(filter: SQLFilter<T>, table: T
             throw new QueryBuilderError(`Filter key "${key}" on table "${table._.name}" is undefined; omit it or use EmptyFilter`)
         }
         if (value === EmptyFilter) continue
-        if (key === 'AND') parts.push(and(...(value as SQLFilter<T>[]).map((f) => compileFilter(f, table, alias, relationsOf))))
+        if (key === 'AND') parts.push(all((value as SQLFilter<T>[]).map((f) => compileFilter(f, table, alias, relationsOf))))
         else if (key === 'OR') parts.push(or(...(value as SQLFilter<T>[]).map((f) => compileFilter(f, table, alias, relationsOf))))
         else if (key === 'NOT') parts.push(not(compileFilter(value as SQLFilter<T>, table, alias, relationsOf)))
         // A raw expression is used as a boolean condition
@@ -176,5 +179,5 @@ export function compileFilter<T extends AnyTable>(filter: SQLFilter<T>, table: T
             parts.push(compileRelationFilter(relation, alias, `${alias}__${key}`, value as SQLFilter | boolean, relationsOf))
         }
     }
-    return and(...parts)
+    return all(parts)
 }

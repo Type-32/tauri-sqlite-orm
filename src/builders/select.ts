@@ -1,8 +1,8 @@
 // db.select() / db.select({ ... }).from(table): Drizzle-style selects with typed partial selections and joins.
 import { Expression, isExpression, Kysely, QueryCreator, sql } from 'kysely'
-import { and, type Condition } from '../operators'
+import type { Condition } from '../operators'
 import type { AnySQLiteColumn, AnyTable, ExtractColumnType, InferSelectModel } from '../types'
-import { columnRef, deserializeValue, displayParameters, isColumn, isTable } from '../serialization'
+import { columnRef, deserializeValue, displayParameters, isColumn, isTable, rowCount, type DeferredParam } from '../serialization'
 import { QueryBuilderError } from '../errors'
 import type { Placeholder } from '../placeholder'
 import { runCompiled, type PlaceholderValues } from './query-base'
@@ -19,10 +19,41 @@ type TableOf<F> = F extends { readonly '~table'?: infer N } ? N : unknown
 /** `never` when a column carries two brands (a view's column re-branded): treated as never nullable. */
 type OrNull<V, TTable, TNullable extends string> = [TTable] extends [never] ? V : TTable extends TNullable ? V | null : V
 
-/** True when every field is a column of a table that may be missing from the row (outer joins). */
-type AllFromNullable<F extends SelectionRecord, TNullable extends string> = {
-    [K in keyof F]: F[K] extends AnySQLiteColumn ? (TableOf<F[K]> extends TNullable ? true : false) : false
-}[keyof F]
+/** Whether a field's columns all come from tables that may be missing from the row (outer joins); expressions never. */
+type FromNullable<F, TNullable extends string> = F extends AnySQLiteColumn
+    ? TableOf<F> extends TNullable ? true : false
+    : F extends AnyTable
+      ? F['_']['name'] extends TNullable ? true : false
+      : F extends Expression<unknown>
+        ? false
+        : F extends SelectionRecord
+          ? AllFromNullable<F, TNullable>
+          : false
+
+/** True when every field, nested ones included, is from a nullable table: the runtime then nulls the whole group. */
+type AllFromNullable<F extends SelectionRecord, TNullable extends string> = [keyof F] extends [never]
+    ? false
+    : { [K in keyof F]: FromNullable<F[K], TNullable> }[keyof F] extends true
+      ? true
+      : false
+
+/** Names of the tables a field's columns come from. */
+type LeafTables<F> = F extends AnySQLiteColumn
+    ? TableOf<F>
+    : F extends AnyTable
+      ? F['_']['name']
+      : F extends Expression<unknown>
+        ? never
+        : F extends SelectionRecord
+          ? { [K in keyof F]: LeafTables<F[K]> }[keyof F]
+          : never
+type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never
+
+/**
+ * Nullable tables inside a group that is itself `| null`: a non-null group proves its table's row exists only when all
+ * its columns come from that one table; with several tables, each may still be missing.
+ */
+type InsideNullableGroup<F, TNullable extends string> = true extends IsUnion<LeafTables<F>> ? TNullable : Exclude<TNullable, LeafTables<F>>
 
 type FieldResult<F, TNullable extends string> = F extends AnySQLiteColumn
     ? OrNull<ExtractColumnType<F>, TableOf<F>, TNullable>
@@ -32,7 +63,7 @@ type FieldResult<F, TNullable extends string> = F extends AnySQLiteColumn
         ? V
         : F extends SelectionRecord
           ? AllFromNullable<F, TNullable> extends true
-              ? Simplify<{ [K in keyof F]: FieldResult<F[K], never> }> | null
+              ? Simplify<{ [K in keyof F]: FieldResult<F[K], InsideNullableGroup<F, TNullable>> }> | null
               : Simplify<{ [K in keyof F]: FieldResult<F[K], TNullable> }>
           : never
 
@@ -95,13 +126,17 @@ function flatten(selection: SelectionRecord, path: string[], leaves: Leaf[], gro
     }
 }
 
+/** Own data property even for keys like `__proto__` (plain assignment would set the prototype). */
+const defineKey = (target: Record<string, unknown>, key: string, value: unknown) =>
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+
 function setPath(target: Record<string, unknown>, path: string[], value: unknown): void {
     let current = target
     for (const key of path.slice(0, -1)) {
-        current[key] ??= {}
+        if (!Object.hasOwn(current, key)) defineKey(current, key, {})
         current = current[key] as Record<string, unknown>
     }
-    current[path[path.length - 1]] = value
+    defineKey(current, path[path.length - 1], value)
 }
 
 export class SelectBuilder<TSelection extends SelectionRecord | undefined> {
@@ -114,6 +149,7 @@ export class SelectBuilder<TSelection extends SelectionRecord | undefined> {
         if (isTable(selection)) {
             throw new QueryBuilderError('select(table) was removed in 1.0: use select().from(table), or select({ ...fields }).from(table)')
         }
+        if (selection && Object.keys(selection).length === 0) throw new QueryBuilderError('select({}) needs at least one field; use select() for all columns')
     }
 
     from<T extends AnyTable>(table: T): SelectQuery<TSelection, T, { [K in T['_']['name']]: T }, never, false> {
@@ -135,8 +171,8 @@ export class SelectQuery<
     private groupings: Expression<unknown>[] = []
     private havingCondition?: Condition
     private ordering: { by: AnySQLiteColumn | Expression<unknown>; direction?: 'asc' | 'desc' }[] = []
-    private limitValue?: number | Placeholder
-    private offsetValue?: number | Placeholder
+    private limitValue?: number | DeferredParam
+    private offsetValue?: number | DeferredParam
     private setOps: { operator: SetOperator; query: AnySelect }[] = []
 
     constructor(
@@ -148,6 +184,9 @@ export class SelectQuery<
     ) {}
 
     private join(type: JoinType, table: AnyTable, on?: Condition) {
+        if ([this.base, ...this.joins.map((j) => j.table)].some((t) => t._.name === table._.name)) {
+            throw new QueryBuilderError(`"${table._.name}" is already in this query; join it again under another name: alias(${table._.name}, '${table._.name}2')`)
+        }
         if (type === 'rightJoin' || type === 'fullJoin') {
             this.nullable.add(this.base._.name)
             for (const join of this.joins) this.nullable.add(join.table._.name)
@@ -180,9 +219,9 @@ export class SelectQuery<
         return this.join('crossJoin', table) as SelectQuery<TSelection, TBase, TTables & { [K in T['_']['name']]: T }, TNullable, true>
     }
 
-    /** Multiple calls are ANDed. */
-    where(condition: Condition): this {
-        this.conditions.push(condition)
+    /** Multiple calls are ANDed; `undefined` is ignored, for optional filters. */
+    where(condition: Condition | undefined): this {
+        if (condition) this.conditions.push(condition)
         return this
     }
 
@@ -212,12 +251,12 @@ export class SelectQuery<
     }
 
     limit(count: number | Placeholder): this {
-        this.limitValue = count
+        this.limitValue = rowCount('limit', count)
         return this
     }
 
     offset(count: number | Placeholder): this {
-        this.offsetValue = count
+        this.offsetValue = rowCount('offset', count)
         return this
     }
 
@@ -260,23 +299,32 @@ export class SelectQuery<
         return { leaves, groups }
     }
 
-    /** The Kysely query; `aliases` names the projected leaves (positional `c0`, `c1`, … by default). */
-    private build(leaves: Leaf[], aliases: string[] = leaves.map((_, i) => `c${i}`)): any {
+    /**
+     * The Kysely query; `aliases` names the projected leaves (positional `c0`, `c1`, … by default).
+     * `limit`/`offset` override the builder's own for one run (first(), paginate()) without changing it.
+     */
+    private build(
+        leaves: Leaf[],
+        aliases: string[] = leaves.map((_, i) => `c${i}`),
+        limit = this.limitValue,
+        offset = this.offsetValue
+    ): any {
         let query: any = this.creator.selectFrom(fromClause(this.base))
         for (const { type, table, on } of this.joins) {
             query = type === 'crossJoin' ? query.crossJoin(fromClause(table)) : query[type](fromClause(table), (join: any) => join.on(on))
         }
         query = query.select(leaves.map((leaf, i) => sql`${leaf.expr}`.as(aliases[i])))
         if (this.distinct) query = query.distinct()
-        if (this.conditions.length > 0) query = query.where(and(...this.conditions))
+        // Kysely ANDs repeated where() calls
+        for (const condition of this.conditions) query = query.where(condition)
         if (this.groupings.length > 0) query = query.groupBy(this.groupings)
         if (this.havingCondition) query = query.having(this.havingCondition)
         for (const { by, direction } of this.ordering) query = query.orderBy(this.orderTarget(by, leaves, aliases), direction)
-        if (this.limitValue !== undefined) query = query.limit(this.limitValue)
-        if (this.offsetValue !== undefined) {
+        if (limit !== undefined) query = query.limit(limit)
+        if (offset !== undefined) {
             // SQLite requires LIMIT before OFFSET; -1 means "no limit"
-            if (this.limitValue === undefined) query = query.limit(-1)
-            query = query.offset(this.offsetValue)
+            if (limit === undefined) query = query.limit(-1)
+            query = query.offset(offset)
         }
         for (const { operator, query: other } of this.setOps) query = query[operator](other.toKyselyExpression())
         return query
@@ -288,7 +336,8 @@ export class SelectQuery<
         // A compound select can only be ordered by its output columns
         const index = leaves.findIndex((leaf) => leaf.column === by)
         if (index === -1) throw new QueryBuilderError(`orderBy(${by._.name}) on a union / intersect / except must use a selected column`)
-        return sql.ref(aliases[index])
+        // One identifier: a view's alias is the column's DB name, which may contain a dot
+        return sql.id(aliases[index])
     }
 
     private toRows(raw: Record<string, unknown>[], leaves: Leaf[], groups: Group[]): SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[] {
@@ -308,18 +357,31 @@ export class SelectQuery<
         })
     }
 
-    async execute(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]> {
+    private async run(limit = this.limitValue, offset = this.offsetValue): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]> {
         const { leaves, groups } = this.shape()
-        return this.toRows((await runCompiled(this.kysely, this.build(leaves).compile())).rows, leaves, groups)
+        const compiled = this.build(leaves, undefined, limit, offset).compile()
+        return this.toRows((await runCompiled(this.kysely, compiled)).rows, leaves, groups)
+    }
+
+    execute(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]> {
+        return this.run()
+    }
+
+    /** Awaiting the query runs it, Drizzle style: `const rows = await db.select().from(users)`. */
+    then<R1 = SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[], R2 = never>(
+        onfulfilled?: ((value: SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]) => R1 | PromiseLike<R1>) | null,
+        onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+    ): Promise<R1 | R2> {
+        return this.execute().then(onfulfilled, onrejected)
     }
 
     all(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]> {
         return this.execute()
     }
 
-    /** First row (adds LIMIT 1), or undefined. */
+    /** First row (runs with LIMIT 1; the query itself is unchanged), or undefined. */
     async get(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins> | undefined> {
-        return (await this.limit(1).execute())[0]
+        return (await this.run(1))[0]
     }
 
     first(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins> | undefined> {
@@ -346,8 +408,8 @@ export class SelectQuery<
         return (await runCompiled(this.kysely, query.compile())).rows.length > 0
     }
 
-    /** Values of one column, in this query's order. */
-    async pluck<C extends AnySQLiteColumn>(column: C): Promise<ExtractColumnType<C>[]> {
+    /** Values of one column, in this query's order (null for a missing outer-joined row). */
+    async pluck<C extends AnySQLiteColumn>(column: C): Promise<FieldResult<C, TNullable>[]> {
         const leaf: Leaf = { path: ['value'], expr: columnRef(column), column }
         const rows = (await runCompiled(this.kysely, this.build([leaf]).compile())).rows
         return rows.map((row) => deserializeValue(row.c0, column))
@@ -367,9 +429,15 @@ export class SelectQuery<
     }> {
         if (page < 1) page = 1
         if (pageSize < 1) pageSize = 10
+        const { limitValue: ownLimit, offsetValue: ownOffset = 0 } = this
+        if ((ownLimit !== undefined && typeof ownLimit !== 'number') || typeof ownOffset !== 'number') {
+            throw new QueryBuilderError('paginate() cannot be combined with a placeholder limit / offset')
+        }
+        // Pages are cut from this query's own rows: a limit/offset on it bounds them, like the total
         const total = await this.count()
         const totalPages = Math.ceil(total / pageSize)
-        const data = await this.limit(pageSize).offset((page - 1) * pageSize).execute()
+        const start = (page - 1) * pageSize
+        const data = await this.run(ownLimit === undefined ? pageSize : Math.max(0, Math.min(pageSize, ownLimit - start)), ownOffset + start)
         return { data, total, page, pageSize, totalPages, hasNextPage: page < totalPages, hasPrevPage: page > 1 }
     }
 

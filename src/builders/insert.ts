@@ -1,16 +1,23 @@
 import { isExpression, Kysely, QueryCreator, QueryResult, sql } from 'kysely'
 import { AnySQLiteColumn, AnyTable, InferSelectModel, InsertData, UpdateData } from '../types'
 import { InsertValidationError } from '../errors'
-import { DeferredParam, deserializeValue, displayParameters, isColumn, serializeValue } from '../serialization'
+import { columnRef, DeferredParam, deserializeValue, displayParameters, isColumn, serializeValue } from '../serialization'
 import type { Condition } from '../operators'
 import type { SelectQuery } from './select'
 import { runCompiled, type PlaceholderValues, type PreparedQuery } from './query-base'
 
 type InsertResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, any>)[]
 
+/** @internal RETURNING list for column keys; sql.id because Kysely would split a column name containing a dot. */
+export const returningList = (table: AnyTable, keys: string[]) =>
+    keys.map((key) => {
+        const name = table._.columns[key]._.name
+        return sql.id(name).as(name)
+    })
+
 /** A value for INSERT / UPDATE SET: another column, a `sql` expression, or a value serialized for `column`. */
 export function assignmentValue(value: unknown, column: AnySQLiteColumn): unknown {
-    if (isColumn(value)) return sql.ref(`${value.__table!._.name}.${value._.name}`)
+    if (isColumn(value)) return columnRef(value)
     if (isExpression(value)) return value
     return serializeValue(value, column)
 }
@@ -157,7 +164,7 @@ export class InsertQueryBuilder<T extends AnyTable> {
         }
 
         if (this._returningColumns.length > 0) {
-            builder = builder.returning(this._returningColumns.map((k) => this._table._.columns[k as string]._.name))
+            builder = builder.returning(returningList(this._table, this._returningColumns as string[]))
         }
         return builder
     }
@@ -167,6 +174,14 @@ export class InsertQueryBuilder<T extends AnyTable> {
         return [
             { lastInsertId: Number(result.insertId ?? 0), rowsAffected: Number(result.numAffectedRows ?? 0) },
         ] as unknown as InsertResult<T>
+    }
+
+    /** Awaiting the builder runs it, Drizzle style: `await db.insert(users).values(…)`. */
+    then<R1 = InsertResult<T>, R2 = never>(
+        onfulfilled?: ((value: InsertResult<T>) => R1 | PromiseLike<R1>) | null,
+        onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+    ): Promise<R1 | R2> {
+        return this.execute().then(onfulfilled, onrejected)
     }
 
     async execute(): Promise<InsertResult<T>> {

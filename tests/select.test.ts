@@ -220,6 +220,41 @@ describe('join and nullability edge cases', () => {
         expect(rows).toEqual([{ pet: 'Stray', extra: { owner: null, one: 1 } }])
     })
 
+    test('nested groups over two outer-joined tables: each may be missing on its own', async () => {
+        const boss = alias(owners, 'boss')
+        const rows = await orm
+            .select({ pet: pets.name, owner: { name: owners.name, boss: { name: boss.name } } })
+            .from(pets)
+            .leftJoin(owners, ownerOf)
+            .leftJoin(boss, eq(owners.bossId, boss.id))
+            .orderBy(pets.id)
+        const _: Equal<(typeof rows)[number], { pet: string; owner: { name: string | null; boss: { name: string } | null } | null }> = true
+        expect(rows).toEqual([
+            { pet: 'Rex', owner: { name: 'Ann', boss: null } },
+            { pet: 'Tweety', owner: { name: 'Ann', boss: null } },
+            { pet: 'Spot', owner: { name: 'Bob', boss: { name: 'Ann' } } },
+            { pet: 'Stray', owner: null },
+        ])
+    })
+
+    test('a deeper group of one outer-joined table: the outer group is the nullable one', async () => {
+        const rows = await orm.select({ owner: { identity: { id: owners.id } } }).from(pets).leftJoin(owners, ownerOf).orderBy(pets.id)
+        const _: Equal<(typeof rows)[number], { owner: { identity: { id: number } } | null }> = true
+        expect(rows.map((r) => r.owner?.identity.id ?? null)).toEqual([1, 1, 2, null])
+    })
+
+    test('pluck of an outer-joined column is typed and returned nullable', async () => {
+        const names = await orm.select().from(pets).leftJoin(owners, ownerOf).orderBy(pets.id).pluck(owners.name)
+        const _: Equal<typeof names, (string | null)[]> = true
+        expect(names).toEqual(['Ann', 'Ann', 'Bob', null])
+    })
+
+    test('selection keys like __proto__ become own properties and leave Object.prototype alone', async () => {
+        const [row] = await orm.select({ ['__proto__']: { polluted: pets.id } } as unknown as { x: typeof pets.id }).from(pets).limit(1)
+        expect(Object.getOwnPropertyNames(row)).toEqual(['__proto__'])
+        expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+    })
+
     test('type errors for misuse (compile-time only)', () => {
         // Never called: only the type errors matter
         const misuse = async () => {
@@ -249,6 +284,13 @@ describe('query helpers on edge inputs', () => {
     test('aggregates over no rows give null, not a converted value', async () => {
         const rows = await orm.select({ latest: max(owners.joinedAt), total: sum(owners.id) }).from(owners).where(eq(owners.id, 999)).execute()
         expect(rows).toEqual([{ latest: null, total: null }])
+    })
+
+    test('paginate pages within the query\'s own limit / offset', async () => {
+        const limited = await orm.select({ id: pets.id }).from(pets).orderBy(pets.id).limit(3).paginate(2, 2)
+        expect({ total: limited.total, pages: limited.totalPages, ids: limited.data.map((p) => p.id) }).toEqual({ total: 3, pages: 2, ids: [3] })
+        const offset = await orm.select({ id: pets.id }).from(pets).orderBy(pets.id).offset(1).paginate(1, 2)
+        expect({ total: offset.total, ids: offset.data.map((p) => p.id) }).toEqual({ total: 3, ids: [2, 3] })
     })
 
     test('paginate clamps page < 1 and pageSize < 1', async () => {

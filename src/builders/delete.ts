@@ -2,9 +2,10 @@ import { Expression, Kysely, QueryCreator, QueryResult } from 'kysely'
 import { AnySQLiteColumn, AnyTable, InferSelectModel } from '../types'
 import { MissingWhereClauseError } from '../errors'
 import { Condition } from '../operators'
-import { deserializeValue, displayParameters } from '../serialization'
+import { deserializeValue, displayParameters, rowCount, type DeferredParam } from '../serialization'
 import type { Placeholder } from '../placeholder'
 import { applyFilters, orderByExpression } from './update'
+import { returningList } from './insert'
 import { runCompiled, type PlaceholderValues, type PreparedQuery } from './query-base'
 
 type DeleteResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, any>)[]
@@ -15,7 +16,7 @@ export class DeleteQueryBuilder<T extends AnyTable> {
     private _conditions: Condition[] = []
     private _allowGlobal = false
     private _orderBy: Expression<unknown>[] = []
-    private _limit?: number | Placeholder
+    private _limit?: number | DeferredParam
 
     constructor(
         private readonly kysely: Kysely<any>,
@@ -44,8 +45,9 @@ export class DeleteQueryBuilder<T extends AnyTable> {
         }) as InferSelectModel<T>[]
     }
 
-    where(condition: Condition): this {
-        this._conditions.push(condition)
+    /** Multiple calls are ANDed; `undefined` is ignored (the where-clause guard still applies). */
+    where(condition: Condition | undefined): this {
+        if (condition) this._conditions.push(condition)
         return this
     }
 
@@ -55,7 +57,7 @@ export class DeleteQueryBuilder<T extends AnyTable> {
     }
 
     limit(count: number | Placeholder): this {
-        this._limit = count
+        this._limit = rowCount('limit', count)
         return this
     }
 
@@ -85,7 +87,7 @@ export class DeleteQueryBuilder<T extends AnyTable> {
         let builder: any = this.creator.deleteFrom(this._table._.name)
         builder = applyFilters(builder, this.creator, this._table, this._conditions, this._orderBy, this._limit)
         if (this._returningColumns.length > 0) {
-            builder = builder.returning(this._returningColumns.map((k) => this._table._.columns[k as string]._.name))
+            builder = builder.returning(returningList(this._table, this._returningColumns as string[]))
         }
         return builder
     }
@@ -93,6 +95,14 @@ export class DeleteQueryBuilder<T extends AnyTable> {
     private mapResult(result: QueryResult<any>): DeleteResult<T> {
         if (this._returningColumns.length > 0) return this.mapReturningRows(result.rows) as DeleteResult<T>
         return [{ rowsAffected: Number(result.numAffectedRows ?? 0) }] as unknown as DeleteResult<T>
+    }
+
+    /** Awaiting the builder runs it, Drizzle style: `await db.delete(users).where(…)`. */
+    then<R1 = DeleteResult<T>, R2 = never>(
+        onfulfilled?: ((value: DeleteResult<T>) => R1 | PromiseLike<R1>) | null,
+        onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+    ): Promise<R1 | R2> {
+        return this.execute().then(onfulfilled, onrejected)
     }
 
     async execute(): Promise<DeleteResult<T>> {
