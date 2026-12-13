@@ -211,7 +211,17 @@ Notes from implementation:
 
 ---
 
-## Phase 5 — `select({...}).from()` (major, `1.0.0`) — needs decision
+## Phase 5 — `select({...}).from()` (major, `1.0.0`)
+
+Status: **done** (go). Tests: `tests/select.test.ts` (runtime + type assertions); all other tests and docs migrated; migration guide `docs/8.migrating-to-1.0.md`.
+
+- `src/builders/select.ts`: `SelectBuilder` (`orm.select()` / `select(selection)` / `selectDistinct`) → `.from(t)` → `SelectQuery`. Selection fields: column, table, expression, nested object; leaves projected as positional `c0, c1, …` and reassembled (deserialized per column; `max/min` carry `mapWith`). Join nullability tracked at type level (columns branded `'~table'` by `sqliteTable`) and at runtime (nested group → `null` when all its columns come from missing outer-joined tables). `alias(table, name)` for self-joins.
+- The old builder survives only as internal `src/builders/relational-select.ts` behind `orm.query`.
+- Columns interpolated into query `sql` templates compile to qualified refs (`TauriQueryCompiler.visitValue`), without making columns Kysely `Expression`s.
+- Removed: `select(table, cols)` (throws), `.include()`, `new TauriORM(db, schema)` (throws), `table._.relations`, relation `where` callbacks, filter `inArray`/`notInArray`, `getTableColumns`, `.autoincrement()`, `orm.rollback()` outside a transaction (throws).
+- Not done: a view's columns selected from a table keep that table's type brand, so a view outer-joined in `select()` isn't typed nullable (runtime is correct). `pluck` takes a column, not a key.
+
+Original scope:
 
 Drizzle: `db.select({ id: users.id, n: count() }).from(users).leftJoin(...)`; result types derived from the selection object, joined tables nullable.
 This repo: `orm.select(users, ['id'])`, joins return flat `"alias.col"` keys.
@@ -233,5 +243,5 @@ This repo: `orm.select(users, ['id'])`, joins return flat `"alias.col"` keys.
 ## Open questions
 
 1. Transactions (0.2): what the spike finds decides whether the queue-based workaround is enough or whether a plugin-sql feature request is needed.
-2. Phase 5: go or no-go.
+2. ~~Phase 5: go or no-go.~~ Go; done.
 3. Minimum SQLite version shipped by plugin-sql on all targets (affects RIGHT/FULL JOIN, `RETURNING`, generated columns).

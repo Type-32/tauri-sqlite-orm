@@ -13,7 +13,7 @@ import { MockDatabase } from './mock-db'
 // ─── Tables ──────────────────────────────────────────────────────────────────
 
 export const users = sqliteTable('users', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     name: text('name').notNull(),
     email: text('email').notNull().unique(),
     age: integer('age'),
@@ -29,7 +29,7 @@ export const users = sqliteTable('users', {
 })
 
 export const posts = sqliteTable('posts', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     title: text('title').notNull(),
     content: text('content').notNull(),
     userId: integer('user_id').notNull().references(() => users.id),
@@ -38,7 +38,7 @@ export const posts = sqliteTable('posts', {
 })
 
 export const tags = sqliteTable('tags', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     name: text('name').notNull().unique(),
 })
 
@@ -55,7 +55,7 @@ export const postTags = sqliteTable(
 
 export const schema = { users, posts, tags, postTags }
 
-defineRelations(schema, (r) => ({
+export const relations = defineRelations(schema, (r) => ({
     users: {
         posts: r.many.posts(),
     },
@@ -74,8 +74,8 @@ defineRelations(schema, (r) => ({
 
 // ─── Factory ──────────────────────────────────────────────────────────────────
 
-export function createOrm(dbPath: string): { orm: TauriORM; db: MockDatabase } {
+export function createOrm(dbPath: string) {
     const db = MockDatabase.open(dbPath)
-    const orm = new TauriORM(db, schema)
+    const orm = new TauriORM(db, { schema, relations })
     return { orm, db }
 }

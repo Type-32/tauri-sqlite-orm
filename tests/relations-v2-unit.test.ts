@@ -6,9 +6,13 @@ import {
     boolean,
     defineRelations,
     defineRelationsPart,
-    eq,
     RelationError,
+    relationsByTableName,
+    type AnyTable,
+    type RelationsValue,
 } from '../src/index'
+
+const rel = (relations: RelationsValue, table: AnyTable, name: string) => relationsByTableName(relations).get(table._.name)![name]
 
 // Unit tests for the Relations v2 API: verify the internal relation config that
 // the query builder consumes. These catch a wrong from/to -> fields/references
@@ -22,11 +26,11 @@ describe('Relations v2: defineRelations config mapping', () => {
             userId: integer('user_id').notNull().references(() => users._.columns.id),
         })
 
-        defineRelations({ users, posts }, (r) => ({
+        const relations = defineRelations({ users, posts }, (r) => ({
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id }) },
         }))
 
-        const config = posts._.relations['author']
+        const config = rel(relations, posts, 'author')
         expect(config.type).toBe('one')
         expect(config.foreignTable).toBe(users)
         expect(config.fields!.map((c) => c._.name)).toEqual(['user_id'])
@@ -40,11 +44,11 @@ describe('Relations v2: defineRelations config mapping', () => {
             userId: integer('user_id').notNull().references(() => users._.columns.id),
         })
 
-        defineRelations({ users, posts }, (r) => ({
+        const relations = defineRelations({ users, posts }, (r) => ({
             users: { posts: r.many.posts({ from: r.users.id, to: r.posts.userId }) },
         }))
 
-        const config = users._.relations['posts']
+        const config = rel(relations, users, 'posts')
         expect(config.type).toBe('many')
         expect(config.foreignTable).toBe(posts)
         // JOIN is `posts.<fields> = users.<references>` -> fields = foreign FK, references = parent PK.
@@ -59,12 +63,12 @@ describe('Relations v2: defineRelations config mapping', () => {
             userId: integer('user_id').notNull().references(() => users._.columns.id),
         })
 
-        defineRelations({ users, posts }, (r) => ({
+        const relations = defineRelations({ users, posts }, (r) => ({
             users: { posts: r.many.posts() },
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id }) },
         }))
 
-        const config = users._.relations['posts']
+        const config = rel(relations, users, 'posts')
         expect(config.type).toBe('many')
         expect(config.foreignTable).toBe(posts)
         expect(config.fields!.map((c) => c._.name)).toEqual(['user_id'])
@@ -78,15 +82,15 @@ describe('Relations v2: defineRelations config mapping', () => {
             authorId: integer('author_id').notNull().references(() => users.id),
         })
 
-        defineRelations({ users, posts }, (r) => ({
+        const relations = defineRelations({ users, posts }, (r) => ({
             users: { posts: r.many.posts() },
             posts: { author: r.one.users() },
         }))
 
-        expect(posts._.relations['author'].fields!.map((c) => c._.name)).toEqual(['author_id'])
-        expect(posts._.relations['author'].references!.map((c) => c._.name)).toEqual(['id'])
-        expect(users._.relations['posts'].fields!.map((c) => c._.name)).toEqual(['author_id'])
-        expect(users._.relations['posts'].references!.map((c) => c._.name)).toEqual(['id'])
+        expect(rel(relations, posts, 'author').fields!.map((c) => c._.name)).toEqual(['author_id'])
+        expect(rel(relations, posts, 'author').references!.map((c) => c._.name)).toEqual(['id'])
+        expect(rel(relations, users, 'posts').fields!.map((c) => c._.name)).toEqual(['author_id'])
+        expect(rel(relations, users, 'posts').references!.map((c) => c._.name)).toEqual(['id'])
     })
 
     test('inference throws when two foreign keys link the tables', () => {
@@ -100,11 +104,11 @@ describe('Relations v2: defineRelations config mapping', () => {
         expect(() => defineRelations({ users, messages }, (r) => ({ messages: { sender: r.one.users() } }))).toThrow(RelationError)
         expect(() => defineRelations({ users, messages }, (r) => ({ users: { sent: r.many.messages() } }))).toThrow(RelationError)
         // Explicit from/to, or pairing by alias, resolves it
-        defineRelations({ users, messages }, (r) => ({
+        const relations = defineRelations({ users, messages }, (r) => ({
             messages: { sender: r.one.users({ from: r.messages.fromId, to: r.users.id, alias: 'sent' }) },
             users: { sent: r.many.messages({ alias: 'sent' }) },
         }))
-        expect(users._.relations['sent'].fields!.map((c) => c._.name)).toEqual(['from_id'])
+        expect(rel(relations, users, 'sent').fields!.map((c) => c._.name)).toEqual(['from_id'])
     })
 
     test('through() many-to-many maps to junctionTable + fromJunction + toJunction', () => {
@@ -115,7 +119,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             tagId: integer('tag_id').notNull().references(() => tags._.columns.id),
         })
 
-        defineRelations({ posts, tags, postTags }, (r) => ({
+        const relations = defineRelations({ posts, tags, postTags }, (r) => ({
             posts: {
                 tags: r.many.tags({
                     from: r.posts.id.through(r.postTags.postId),
@@ -124,7 +128,7 @@ describe('Relations v2: defineRelations config mapping', () => {
             },
         }))
 
-        const config = posts._.relations['tags']
+        const config = rel(relations, posts, 'tags')
         expect(config.type).toBe('many')
         expect(config.foreignTable).toBe(tags)
         expect(config.junctionTable).toBe(postTags)
@@ -141,11 +145,11 @@ describe('Relations v2: defineRelations config mapping', () => {
             userId: integer('user_id').notNull().references(() => users._.columns.id),
         })
 
-        defineRelations({ users, posts }, (r) => ({
+        const relations = defineRelations({ users, posts }, (r) => ({
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id, optional: false }) },
         }))
 
-        expect(posts._.relations['author'].optional).toBe(false)
+        expect(rel(relations, posts, 'author').optional).toBe(false)
     })
 
     test('alias propagates to config', () => {
@@ -155,11 +159,11 @@ describe('Relations v2: defineRelations config mapping', () => {
             userId: integer('user_id').notNull().references(() => users._.columns.id),
         })
 
-        defineRelations({ users, posts }, (r) => ({
+        const relations = defineRelations({ users, posts }, (r) => ({
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id, alias: 'author_user' }) },
         }))
 
-        expect(posts._.relations['author'].alias).toBe('author_user')
+        expect(rel(relations, posts, 'author').alias).toBe('author_user')
     })
 
     test('where filter propagates to config', () => {
@@ -170,14 +174,15 @@ describe('Relations v2: defineRelations config mapping', () => {
             published: boolean('published').notNull().default(false),
         })
 
-        const whereFn = (alias: string) => eq(posts._.columns.published, true, alias)
-        defineRelations({ users, posts }, (r) => ({
+        const where = { published: true }
+        const relations = defineRelations({ users, posts }, (r) => ({
             users: {
-                publishedPosts: r.many.posts({ from: r.users.id, to: r.posts.userId, where: whereFn }),
+                publishedPosts: r.many.posts({ from: r.users.id, to: r.posts.userId, where }),
             },
         }))
 
-        expect(users._.relations['publishedPosts'].where).toBe(whereFn)
+        // The object filter is compiled to an alias-aware condition builder (behavior covered by relations-v2.test.ts)
+        expect(typeof rel(relations, users, 'publishedPosts').where).toBe('function')
     })
 })
 
@@ -221,7 +226,7 @@ describe('Relations v2: defineRelations return value', () => {
         expect(Object.keys(relations.posts)).toEqual(['author'])
     })
 
-    test('defineRelationsPart attaches relations and returns only what it defines', () => {
+    test('defineRelationsPart resolves relations and returns only what it defines', () => {
         const users = sqliteTable('users', { id: integer('id').primaryKey() })
         const posts = sqliteTable('posts', {
             id: integer('id').primaryKey(),
@@ -232,7 +237,7 @@ describe('Relations v2: defineRelations return value', () => {
             posts: { author: r.one.users({ from: r.posts.userId, to: r.users.id }) },
         }))
 
-        expect(posts._.relations['author'].type).toBe('one')
+        expect(rel(part, posts, 'author').type).toBe('one')
         expect(Object.keys(part)).toEqual(['posts'])
     })
 })

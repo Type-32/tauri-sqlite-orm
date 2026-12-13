@@ -134,7 +134,7 @@ export const userToArticle = sqliteTable('user_to_article', {
 })
 
 export const volume = sqliteTable('volume', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     volumeNumber: integer('volume_number').notNull(),
     academicYearStart: integer('academic_year_start').notNull(),
     academicYearEnd: integer('academic_year_end').notNull(),
@@ -148,7 +148,7 @@ export const volume = sqliteTable('volume', {
 })
 
 export const issue = sqliteTable('issue', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     title: text('title').notNull(),
     description: text('description'),
     status: text('status', { enum: issueStatusEnum })
@@ -173,7 +173,7 @@ export const issue = sqliteTable('issue', {
 })
 
 export const paper = sqliteTable('paper', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     title: text('title').notNull(),
     abstract: text('abstract'),
     keywords: text('keywords', { mode: 'json' })
@@ -279,10 +279,8 @@ export const productionSchema = {
 
 // ─── Factory ─────────────────────────────────────────────────────────────────
 
-export function createProductionOrm(
-    dbPath: string
-): { orm: TauriORM; db: MockDatabase } {
+export function createProductionOrm(dbPath: string) {
     const db = MockDatabase.open(dbPath)
-    const orm = new TauriORM(db, productionSchema)
+    const orm = new TauriORM(db, { schema: productionSchema, relations })
     return { orm, db }
 }

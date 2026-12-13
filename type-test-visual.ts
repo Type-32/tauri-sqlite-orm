@@ -15,7 +15,7 @@ import Database from '@tauri-apps/plugin-sql'
 
 // Define a realistic schema
 const users = sqliteTable('users', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     email: text('email').notNull().unique(),
     name: text('name').notNull(),
     bio: text('bio'), // nullable
@@ -135,7 +135,7 @@ type UserWithSessionsAndUser = InferRelationalSelectModel<
 
 async function runtimeTypeTest() {
     const db = await Database.load('sqlite:test.db')
-    const orm = new TauriORM(db, { users })
+    const orm = new TauriORM(db, { schema: { users } })
     
     // Insert a user
     const inserted = await orm.insert(users)
@@ -159,7 +159,7 @@ async function runtimeTypeTest() {
     }
     
     // Select a user
-    const selected = await orm.select(users).where(/* condition */).get()
+    const selected = await orm.select().from(users).get()
     
     // Hover over 'selected' - should be UserSelect | undefined
     if (selected) {

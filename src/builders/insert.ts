@@ -3,7 +3,7 @@ import { AnySQLiteColumn, AnyTable, InferSelectModel, InsertData, UpdateData } f
 import { InsertValidationError } from '../errors'
 import { DeferredParam, deserializeValue, displayParameters, isColumn, serializeValue } from '../serialization'
 import type { Condition } from '../operators'
-import type { SelectQueryBuilder } from './select'
+import type { SelectQuery } from './select'
 import { runCompiled, type PlaceholderValues, type PreparedQuery } from './query-base'
 
 type InsertResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, any>)[]
@@ -18,7 +18,7 @@ export function assignmentValue(value: unknown, column: AnySQLiteColumn): unknow
 export class InsertQueryBuilder<T extends AnyTable> {
     private _table: T
     private _dataSets: InsertData<T>[] = []
-    private _source?: SelectQueryBuilder<AnyTable, any>
+    private _source?: SelectQuery<any, any, any, any, any>
     private _returningColumns: (keyof T['_']['columns'])[] = []
     private _onConflict?: {
         action: 'nothing' | 'update'
@@ -44,7 +44,7 @@ export class InsertQueryBuilder<T extends AnyTable> {
     }
 
     /** INSERT … SELECT: the query's selected column keys must exist on this table (matched by key). */
-    select(query: SelectQueryBuilder<AnyTable, any>): this {
+    select(query: SelectQuery<any, any, any, any, any>): this {
         this._source = query
         return this
     }

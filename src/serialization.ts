@@ -2,7 +2,8 @@
  * Serialization and Deserialization utilities for SQLite type conversion
  */
 
-import { AnySQLiteColumn } from './types'
+import { sql } from 'kysely'
+import type { AnySQLiteColumn, AnyTable } from './types'
 import { Placeholder } from './placeholder'
 import { QueryBuilderError } from './errors'
 
@@ -21,6 +22,16 @@ export class DeferredParam {
 /** A column object used as a value (`eq(posts.userId, users.id)`, `set({ total: orders.amount })`). */
 export const isColumn = (value: unknown): value is AnySQLiteColumn =>
     typeof value === 'object' && value !== null && '__table' in value && 'options' in value && '_' in value
+
+/** A table (or alias / view) object: has `_.columns`. */
+export const isTable = (value: unknown): value is AnyTable =>
+    typeof value === 'object' && value !== null && '_' in value && typeof value._ === 'object' && value._ !== null && 'columns' in value._
+
+/** `"table"."column"`, qualified by `tableAlias` or the column's own table (an `alias()` table's name is the alias). */
+export const columnRef = (column: AnySQLiteColumn, tableAlias?: string) => {
+    const table = tableAlias ?? column.__table?._.name
+    return sql.ref(table ? `${table}.${column._.name}` : column._.name)
+}
 
 function placeholderValue(values: Record<string, unknown>, name: string): unknown {
     if (!(name in values)) throw new QueryBuilderError(`No value for placeholder "${name}"; pass it to execute()`)

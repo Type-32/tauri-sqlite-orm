@@ -15,9 +15,12 @@ import { MigrationError, TauriORMError, TransactionNotSupportedError, Transactio
 import type { Index, TableExtra } from './constraints'
 import { relationsByTableName, type RelationsValue } from './relations-v2'
 import { createRelationalQuery, type RelationalQuery } from './relational-query'
+import { RelationalSelect } from './builders/relational-select'
 import { compileFilter, type SQLFilter } from './filters'
 import {
-    SelectQueryBuilder,
+    SelectBuilder,
+    SelectQuery,
+    type SelectionRecord,
     InsertQueryBuilder,
     UpdateQueryBuilder,
     DeleteQueryBuilder,
@@ -180,11 +183,6 @@ export class SQLiteColumn<
         return this.with({ primaryKey: true, notNull: true, autoincrement: config?.autoIncrement ?? this._.autoincrement })
     }
 
-    /** @deprecated Use `.primaryKey({ autoIncrement: true })`. */
-    autoincrement(): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, true, TEnum, TCustomType, TGenerated> {
-        return this.with({ autoincrement: true })
-    }
-
     unique(name?: string): SQLiteColumn<TName, TType, TMode, TNotNull, THasDefault, TAutoincrement, TEnum, TCustomType, TGenerated> {
         return this.with({ unique: true, uniqueName: name })
     }
@@ -259,7 +257,8 @@ export class Table<TColumns extends Record<string, AnySQLiteColumn>, TTableName 
     _: {
         name: TTableName
         columns: TColumns
-        relations: Record<string, RelationConfig>
+        /** Set by alias(): the real table this alias selects from (`FROM <alias> AS <name>`). */
+        alias?: string
         /** Indexes and table-level constraints from sqliteTable()'s third argument. */
         extra: TableExtra[]
         /** Set by sqliteView(): the view's SELECT (managed by migrate()), or `existing` for an unmanaged view. */
@@ -271,12 +270,22 @@ export class Table<TColumns extends Record<string, AnySQLiteColumn>, TTableName 
     declare readonly $inferInsert: InferInsertModel<Table<TColumns, TTableName>>
 
     constructor(name: TTableName, columns: TColumns) {
-        this._ = { name, columns, relations: {}, extra: [] }
+        this._ = { name, columns, extra: [] }
     }
 }
 
 /** A table whose columns are also direct properties: `users.id === users._.columns.id`. */
-export type SQLiteTable<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> = Table<TColumns, TTableName> & TColumns
+/**
+ * Columns as table properties, each branded (type-only) with its table's name so `db.select()` can tell which
+ * outer-joined table a selected column comes from.
+ */
+export type TableColumns<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> = {
+    [K in keyof TColumns]: TColumns[K] & { readonly '~table'?: TTableName }
+}
+
+/** A table whose columns are also direct properties: `users.id === users._.columns.id`. */
+export type SQLiteTable<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> = Table<TColumns, TTableName> &
+    TableColumns<TColumns, TTableName>
 
 /** Third argument of sqliteTable(): returns the table's indexes and table-level constraints. */
 export type TableExtraConfig<TColumns extends Record<string, AnySQLiteColumn>, TTableName extends string> = (
@@ -296,7 +305,8 @@ export function createTable<TTableName extends string, TColumns extends Record<s
         // Clone: a column object shared between tables (e.g. a spread `timestamps` bundle) needs its own name and owner.
         owned[key] = new SQLiteColumn(column._.name || nameFromKey(key), column.type, column.options)
     }
-    const table = Object.assign(new Table(tableName, owned as TColumns), owned as TColumns)
+    // The `~table` brand is type-only, so the plain columns satisfy TableColumns
+    const table = Object.assign(new Table(tableName, owned as TColumns), owned) as SQLiteTable<TColumns, TTableName>
     for (const column of Object.values(owned)) column.__table = table
     if (extraConfig) {
         table._.extra = extraConfig(table)
@@ -359,7 +369,7 @@ export type SQLSubquery = Expression<any>
 
 export interface TauriORMConfig<TSchema extends Record<string, AnyTable>, TRelations extends RelationsValue> {
     schema: TSchema
-    /** From defineRelations() (merge parts with spread). Omitted: relations attached to the tables are used (deprecated). */
+    /** From defineRelations() (merge parts with spread). Needed for `orm.query` `with` and relation filters. */
     relations?: TRelations
 }
 
@@ -378,33 +388,33 @@ export class TauriORM<
     /** Relational queries: `orm.query.users.findMany({ where, with: { posts: true } })`. */
     readonly query: RelationalQuery<TSchema, TRelations>
 
-    constructor(db: DatabaseLike, config?: TauriORMConfig<TSchema, TRelations>)
-    /** @deprecated Pass `{ schema, relations }` (relations from defineRelations()). */
-    constructor(db: DatabaseLike, schema?: TSchema)
     constructor(
         private db: DatabaseLike,
-        configOrSchema?: TauriORMConfig<TSchema, TRelations> | TSchema
+        config: TauriORMConfig<TSchema, TRelations> = { schema: {} as TSchema }
     ) {
         this.kysely = new Kysely({ dialect: new TauriDialect(db) })
         // A schema may contain a table keyed `schema`; a config's `schema` is a record of tables, not a table
-        const isConfig = configOrSchema !== undefined && 'schema' in configOrSchema && !(configOrSchema.schema instanceof Table)
-        this.config = (isConfig ? configOrSchema : { schema: configOrSchema ?? {} }) as TauriORMConfig<TSchema, TRelations>
-
-        for (const value of Object.values(this.config.schema)) {
+        if (!('schema' in config) || config.schema instanceof Table) {
+            throw new TauriORMError('new TauriORM(db, schema) was removed in 1.0: pass new TauriORM(db, { schema, relations })')
+        }
+        this.config = config
+        for (const value of Object.values(config.schema)) {
             if (value instanceof Table) this.tables.set(value._.name, value)
         }
-        const byName = this.config.relations && relationsByTableName(this.config.relations)
-        this.relationsOf = byName ? (table) => byName.get(table._.name) ?? {} : (table) => table._.relations
-        this.query = createRelationalQuery(this, this.config.schema, this.relationsOf)
+        const byName = config.relations ? relationsByTableName(config.relations) : new Map<string, Record<string, RelationConfig>>()
+        this.relationsOf = (table) => byName.get(table._.name) ?? {}
+        this.query = createRelationalQuery(
+            (table, columns) => new RelationalSelect(this.kysely, table, columns, this.relationsOf),
+            config.schema,
+            this.relationsOf
+        )
     }
 
     /** Row count, optionally filtered by a condition (`eq(users.age, 30)`) or an object filter (`{ age: { gt: 18 } }`). */
     async $count<T extends AnyTable>(table: T, where?: Expression<SqlBool> | SQLFilter<T>): Promise<number> {
-        let builder = this.select(table)
-        if (where) {
-            builder = builder.where(isExpression(where) ? where : compileFilter(where, table, table._.name, this.relationsOf))
-        }
-        return builder.count()
+        const query = this.select().from(table)
+        if (where) query.where(isExpression(where) ? where : compileFilter(where, table, table._.name, this.relationsOf))
+        return query.count()
     }
 
     /**
@@ -837,18 +847,21 @@ export class TauriORM<
         }
     }
 
-    select<T extends AnyTable, C extends (keyof T['_']['columns'])[] | undefined = undefined>(
-        table: T,
-        columns?: C
-    ): SelectQueryBuilder<T, C> {
-        const internalTable = this.tables.get(table._.name)
-        if (!internalTable) {
-            console.warn(
-                `[Tauri-ORM] Table "${table._.name}" was not passed in the schema to the ORM constructor. Relations will not be available.`
-            )
-            return new SelectQueryBuilder(this.kysely, table, columns, this.relationsOf)
-        }
-        return new SelectQueryBuilder(this.kysely, internalTable as T, columns, this.relationsOf)
+    /**
+     * `db.select().from(users)` (all columns), or `db.select({ id: users.id, n: count() }).from(users)`.
+     * After joins, `select()` returns `{ [tableName]: row }`; outer-joined tables are nullable.
+     */
+    select(): SelectBuilder<undefined>
+    select<S extends SelectionRecord>(selection: S): SelectBuilder<S>
+    select(selection?: SelectionRecord): SelectBuilder<SelectionRecord | undefined> {
+        return new SelectBuilder(this.kysely, this.kysely, selection, false)
+    }
+
+    /** SELECT DISTINCT; same forms as select(). */
+    selectDistinct(): SelectBuilder<undefined>
+    selectDistinct<S extends SelectionRecord>(selection: S): SelectBuilder<S>
+    selectDistinct(selection?: SelectionRecord): SelectBuilder<SelectionRecord | undefined> {
+        return new SelectBuilder(this.kysely, this.kysely, selection, true)
     }
 
     insert<T extends AnyTable>(table: T): InsertQueryBuilder<T> {
@@ -880,11 +893,11 @@ export class TauriORM<
     }
 
     $with(alias: string): {
-        as: (query: SelectQueryBuilder<any, any>) => WithQueryBuilder
+        as: (query: SelectQuery<any, any, any, any, any>) => WithQueryBuilder
     } {
-        const withBuilder = new WithQueryBuilder(this.kysely, this.relationsOf)
+        const withBuilder = new WithQueryBuilder(this.kysely)
         return {
-            as: (query: SelectQueryBuilder<any, any>) => {
+            as: (query: SelectQuery<any, any, any, any, any>) => {
                 withBuilder.with(alias, query)
                 return withBuilder
             },
@@ -935,8 +948,9 @@ export class TauriORM<
         }
     }
 
-    /** Abort the current transaction: throws `TransactionRollbackError`, which `transaction()` rolls back and rethrows. */
+    /** Abort the current transaction: call on `tx`. Throws `TransactionRollbackError`, which `transaction()` rolls back and rethrows. */
     rollback(): never {
+        if (this.txDepth === 0) throw new TauriORMError('rollback() aborts a transaction: call it on the `tx` passed to transaction()')
         throw new TransactionRollbackError()
     }
 
@@ -1090,7 +1104,14 @@ export class TauriORM<
 }
 
 // Helper functions
-export const getColumns = <T extends AnyTable>(table: T): T['_']['columns'] => table._.columns
+/** All columns of a table, e.g. to spread into a selection: `db.select({ ...getColumns(users), n: count() })`. */
+export const getColumns = <T extends AnyTable>(table: T) =>
+    // The `~table` brand is type-only
+    table._.columns as TableColumns<T['_']['columns'], T['_']['name']>
 
-/** @deprecated Use `getColumns` (Drizzle v1 name). */
-export const getTableColumns = getColumns
+/** The same table under another name, for self-joins: `const parent = alias(users, 'parent')`. */
+export const alias = <T extends AnyTable, TAlias extends string>(table: T, name: TAlias): SQLiteTable<T['_']['columns'], TAlias> => {
+    const aliased = createTable(name, table._.columns, (key) => key, undefined)
+    aliased._.alias = table._.alias ?? table._.name
+    return aliased
+}

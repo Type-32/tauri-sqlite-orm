@@ -29,10 +29,6 @@ export type ColumnOperators<V> = {
     contains?: string
     startsWith?: string
     endsWith?: string
-    /** @deprecated Use `in`. */
-    inArray?: readonly V[]
-    /** @deprecated Use `notIn`. */
-    notInArray?: readonly V[]
     OR?: ColumnFilter<V>[]
     AND?: ColumnFilter<V>[]
     NOT?: ColumnFilter<V>
@@ -60,7 +56,7 @@ export type SQLFilter<T extends AnyTable = AnyTable> = {
 
 const OPERATOR_KEYS = new Set([
     'eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn', 'like', 'notLike', 'ilike', 'notIlike', 'between',
-    'isNull', 'isNotNull', 'contains', 'startsWith', 'endsWith', 'inArray', 'notInArray', 'OR', 'AND', 'NOT',
+    'isNull', 'isNotNull', 'contains', 'startsWith', 'endsWith', 'OR', 'AND', 'NOT',
 ])
 
 /** Columns of `table` as `sql` refs qualified by `alias`. */
@@ -100,8 +96,8 @@ function compileColumn(col: AnySQLiteColumn, value: unknown, alias: string): Con
             case 'gte': parts.push(sql<SqlBool>`${r} >= ${v(operand)}`); break
             case 'lt': parts.push(sql<SqlBool>`${r} < ${v(operand)}`); break
             case 'lte': parts.push(sql<SqlBool>`${r} <= ${v(operand)}`); break
-            case 'in': case 'inArray': parts.push(list(operand as unknown[], false)); break
-            case 'notIn': case 'notInArray': parts.push(list(operand as unknown[], true)); break
+            case 'in': parts.push(list(operand as unknown[], false)); break
+            case 'notIn': parts.push(list(operand as unknown[], true)); break
             case 'like': parts.push(sql<SqlBool>`${r} LIKE ${sql.val(operand)}`); break
             case 'notLike': parts.push(sql<SqlBool>`${r} NOT LIKE ${sql.val(operand)}`); break
             case 'ilike': parts.push(sql<SqlBool>`${r} LIKE ${sql.val(operand)} COLLATE NOCASE`); break

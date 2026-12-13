@@ -1,26 +1,34 @@
 import { Expression, sql } from 'kysely'
-import { AnySQLiteColumn } from './types'
+import { AnySQLiteColumn, ExtractColumnType } from './types'
+import { columnRef } from './serialization'
+
+// Columns are qualified by their table (or alias), so aggregates stay unambiguous across joins.
 
 export const count = (column?: AnySQLiteColumn): Expression<number> =>
-    sql<number>`COUNT(${column ? sql.ref(column._.name) : sql.raw('*')})`
+    sql<number>`COUNT(${column ? columnRef(column) : sql.raw('*')})`
 
 export const countDistinct = (column: AnySQLiteColumn): Expression<number> =>
-    sql<number>`COUNT(DISTINCT ${sql.ref(column._.name)})`
+    sql<number>`COUNT(DISTINCT ${columnRef(column)})`
 
-export const sum = (column: AnySQLiteColumn): Expression<number> =>
-    sql<number>`SUM(${sql.ref(column._.name)})`
+export const sum = (column: AnySQLiteColumn): Expression<number | null> =>
+    sql<number | null>`SUM(${columnRef(column)})`
 
-export const avg = (column: AnySQLiteColumn): Expression<number> =>
-    sql<number>`AVG(${sql.ref(column._.name)})`
+export const avg = (column: AnySQLiteColumn): Expression<number | null> =>
+    sql<number | null>`AVG(${columnRef(column)})`
 
-export const max = <T = any>(column: AnySQLiteColumn): Expression<T> =>
-    sql<T>`MAX(${sql.ref(column._.name)})`
+/** An expression whose result db.select() converts like `column` (e.g. a timestamp number back to a Date). */
+const mappedWith = <T>(expr: Expression<T>, column: AnySQLiteColumn) => Object.assign(expr, { mapWith: column })
 
-export const min = <T = any>(column: AnySQLiteColumn): Expression<T> =>
-    sql<T>`MIN(${sql.ref(column._.name)})`
+/** NULL when there are no rows; otherwise converted like the column (a timestamp column gives a Date). */
+export const max = <C extends AnySQLiteColumn>(column: C) =>
+    mappedWith(sql<NonNullable<ExtractColumnType<C>> | null>`MAX(${columnRef(column)})`, column)
 
-export const groupConcat = (column: AnySQLiteColumn, separator: string = ','): Expression<string> =>
-    sql<string>`GROUP_CONCAT(${sql.ref(column._.name)}, ${sql.val(separator)})`
+/** NULL when there are no rows; otherwise converted like the column (a timestamp column gives a Date). */
+export const min = <C extends AnySQLiteColumn>(column: C) =>
+    mappedWith(sql<NonNullable<ExtractColumnType<C>> | null>`MIN(${columnRef(column)})`, column)
+
+export const groupConcat = (column: AnySQLiteColumn, separator: string = ','): Expression<string | null> =>
+    sql<string | null>`GROUP_CONCAT(${columnRef(column)}, ${sql.val(separator)})`
 
 export const as = <T>(aggregate: Expression<T>, alias: string): Expression<T> & { alias: string } =>
     Object.assign(aggregate, { alias })

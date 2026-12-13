@@ -1,12 +1,12 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
-import { eq, gt, like, desc, sql, inArray, exists, sqliteTable, integer, text, defineRelations, TauriORM } from '../src/index'
+import { eq, like, desc, inArray, exists, alias, sqliteTable, integer, text, defineRelations, TauriORM } from '../src/index'
 import { subquery } from '../src/subquery'
 import { MockDatabase, removeDb } from './helpers/mock-db'
 import { createOrm, users, posts, tags, postTags } from './helpers/schema'
 
 const DB_PATH = 'relations-test.db'
 
-let orm: TauriORM
+let orm: ReturnType<typeof createOrm>['orm']
 let db: MockDatabase
 
 // Seeded IDs for assertions
@@ -68,16 +68,11 @@ afterAll(() => {
 
 // ─── One-to-many: users → posts ───────────────────────────────────────────────
 
-describe('One-to-many: users.include({ posts })', () => {
+describe('One-to-many: query.users.findMany({ with: { posts } })', () => {
     test('loads related posts for each user', async () => {
-        const rows = await orm.select(users)
-            .include({ posts: true })
-            .all()
-
-        // .include() results aren't typed yet (Phase 3 of plans/drizzle-v1-alignment.md)
-        type WithPosts = { id: number; posts: unknown[] }
-        const alice = (rows as unknown as WithPosts[]).find(r => r.id === aliceId)
-        const bob = (rows as unknown as WithPosts[]).find(r => r.id === bobId)
+        const rows = await orm.query.users.findMany({ with: { posts: true } })
+        const alice = rows.find((r) => r.id === aliceId)
+        const bob = rows.find((r) => r.id === bobId)
 
         expect(alice).toBeDefined()
         expect(bob).toBeDefined()
@@ -86,141 +81,117 @@ describe('One-to-many: users.include({ posts })', () => {
     })
 
     test('post titles are correct', async () => {
-        const [alice] = (await orm.select(users)
-            .where(eq(users._.columns.id, aliceId, users._.name))
-            .include({ posts: true })
-            .all()) as unknown as { posts: { title: string }[] }[]
+        const alice = await orm.query.users.findFirst({ where: { id: aliceId }, with: { posts: true } })
 
-        const titles = alice.posts.map((p) => p.title)
+        const titles = alice!.posts.map((p) => p.title)
         expect(titles).toContain('Alice Post 1')
         expect(titles).toContain('Alice Post 2')
     })
 
     test('user with no posts has empty array', async () => {
-        // Add a user with no posts
         const lonely = await orm.insert(users)
             .values({ name: 'Lonely', email: 'lonely@rel.com', isActive: true, role: 'user' })
             .returningFirst()
 
-        const [row] = await orm.select(users)
-            .where(eq(users._.columns.id, lonely!.id, users._.name))
-            .include({ posts: true })
-            .all()
+        const row = await orm.query.users.findFirst({ where: { id: lonely!.id }, with: { posts: true } })
+        expect(row!.posts).toHaveLength(0)
 
-        expect((row as any).posts ?? []).toHaveLength(0)
-
-        await orm.delete(users).where(eq(users._.columns.id, lonely!.id, users._.name)).execute()
+        await orm.delete(users).where(eq(users.id, lonely!.id)).execute()
     })
 })
 
 // ─── Many-to-one: posts → user ────────────────────────────────────────────────
 
-describe('Many-to-one: posts.include({ user })', () => {
+describe('Many-to-one: query.posts.findMany({ with: { user } })', () => {
     test('loads the related user for each post', async () => {
-        const rows = await orm.select(posts)
-            .include({ user: true })
-            .all()
+        const rows = await orm.query.posts.findMany({ with: { user: true } })
 
         expect(rows.length).toBeGreaterThan(0)
         for (const row of rows) {
-            expect((row as any).user).toBeDefined()
-            expect(typeof (row as any).user.name).toBe('string')
+            expect(row.user).toBeDefined()
+            expect(typeof row.user!.name).toBe('string')
         }
     })
 
     test('user data matches seeded data', async () => {
-        const [p1] = await orm.select(posts)
-            .where(eq(posts._.columns.id, post1Id, posts._.name))
-            .include({ user: true })
-            .all()
+        const p1 = await orm.query.posts.findFirst({ where: { id: post1Id }, with: { user: true } })
 
-        expect((p1 as any).user.name).toBe('Alice')
-        expect((p1 as any).user.email).toBe('alice@rel.com')
+        expect(p1!.user!.name).toBe('Alice')
+        expect(p1!.user!.email).toBe('alice@rel.com')
     })
 })
 
 // ─── Many-to-many (Drizzle-style): posts → postTags → tags ────────────────────
 
-describe('Many-to-many: posts.include({ postTags: { with: { tag: true } } })', () => {
+describe('Many-to-many: query.posts with { postTags: { with: { tag: true } } }', () => {
     test('loads postTags with nested tag for posts through junction', async () => {
-        const rows = await orm.select(posts)
-            .include({ postTags: { with: { tag: true } } })
-            .all()
+        const rows = await orm.query.posts.findMany({ with: { postTags: { with: { tag: true } } } })
 
-        const p1 = rows.find(r => r.id === post1Id) as any
+        const p1 = rows.find((r) => r.id === post1Id)
         expect(p1).toBeDefined()
-        expect(p1.postTags).toHaveLength(2)
+        expect(p1!.postTags).toHaveLength(2)
 
-        const tagNames = p1.postTags.map((pt: any) => pt.tag.name)
+        const tagNames = p1!.postTags.map((pt) => pt.tag!.name)
         expect(tagNames).toContain('javascript')
         expect(tagNames).toContain('typescript')
     })
 
     test('post with one tag loads correctly', async () => {
-        const [p3] = await orm.select(posts)
-            .where(eq(posts._.columns.id, post3Id, posts._.name))
-            .include({ postTags: { with: { tag: true } } })
-            .all()
+        const p3 = await orm.query.posts.findFirst({ where: { id: post3Id }, with: { postTags: { with: { tag: true } } } })
 
-        expect((p3 as any).postTags).toHaveLength(1)
-        expect((p3 as any).postTags[0].tag.name).toBe('javascript')
+        expect(p3!.postTags).toHaveLength(1)
+        expect(p3!.postTags[0].tag!.name).toBe('javascript')
     })
 
     test('post with no tags has empty array', async () => {
-        const [p2] = await orm.select(posts)
-            .where(eq(posts._.columns.id, post2Id, posts._.name))
-            .include({ postTags: true })
-            .all()
+        const p2 = await orm.query.posts.findFirst({ where: { id: post2Id }, with: { postTags: true } })
 
-        expect((p2 as any).postTags ?? []).toHaveLength(0)
+        expect(p2!.postTags).toHaveLength(0)
     })
 
     test('postTags only (without nested tag)', async () => {
-        const [p1] = await orm.select(posts)
-            .where(eq(posts._.columns.id, post1Id, posts._.name))
-            .include({ postTags: true })
-            .all()
+        const p1 = await orm.query.posts.findFirst({ where: { id: post1Id }, with: { postTags: true } })
 
-        expect((p1 as any).postTags).toHaveLength(2)
-        expect((p1 as any).postTags[0]).toHaveProperty('postId')
-        expect((p1 as any).postTags[0]).toHaveProperty('tagId')
+        expect(p1!.postTags).toHaveLength(2)
+        expect(p1!.postTags[0]).toHaveProperty('postId')
+        expect(p1!.postTags[0]).toHaveProperty('tagId')
     })
 })
 
 // ─── Column selection in relations ───────────────────────────────────────────
 
-describe('Column selection in includes', () => {
+describe('Column selection in with', () => {
     test('postTags with columns + nested tag with columns', async () => {
-        const [p1] = await orm.select(posts)
-            .where(eq(posts._.columns.id, post1Id, posts._.name))
-            .include({
+        const p1 = await orm.query.posts.findFirst({
+            where: { id: post1Id },
+            with: {
                 postTags: {
-                    columns: ['postId', 'tagId'],
+                    columns: { postId: true, tagId: true },
                     with: { tag: { columns: { id: true, name: true } } },
                 },
-            })
-            .all()
-        expect((p1 as any).postTags).toHaveLength(2)
-        expect((p1 as any).postTags[0].postId).toBe(post1Id)
-        expect((p1 as any).postTags[0].tag).toBeDefined()
-        expect((p1 as any).postTags[0].tag.name).toBeDefined()
-        expect((p1 as any).postTags[0].tag.id).toBeDefined()
+            },
+        })
+        expect(p1!.postTags).toHaveLength(2)
+        expect(p1!.postTags[0].postId).toBe(post1Id)
+        expect(p1!.postTags[0].tag).toBeDefined()
+        expect(p1!.postTags[0].tag!.name).toBeDefined()
+        expect(p1!.postTags[0].tag!.id).toBeDefined()
     })
 })
 
-// ─── Combined includes ────────────────────────────────────────────────────────
+// ─── Combined relations ───────────────────────────────────────────────────────
 
-describe('Combined includes: posts.include({ user, postTags: { with: { tag: true } } })', () => {
+describe('Combined with: { user, postTags: { with: { tag: true } } }', () => {
     test('loads both user and postTags with tags simultaneously', async () => {
-        const [p1] = await orm.select(posts)
-            .where(eq(posts._.columns.id, post1Id, posts._.name))
-            .include({ user: true, postTags: { with: { tag: true } } })
-            .all()
+        const p1 = await orm.query.posts.findFirst({
+            where: { id: post1Id },
+            with: { user: true, postTags: { with: { tag: true } } },
+        })
 
-        expect((p1 as any).user).toBeDefined()
-        expect((p1 as any).user.name).toBe('Alice')
-        expect((p1 as any).postTags).toHaveLength(2)
-        expect((p1 as any).postTags[0].tag.name).toBeDefined()
+        expect(p1!.user).toBeDefined()
+        expect(p1!.user!.name).toBe('Alice')
+        expect(p1!.postTags).toHaveLength(2)
+        expect(p1!.postTags[0].tag!.name).toBeDefined()
     })
 })
 
@@ -228,53 +199,51 @@ describe('Combined includes: posts.include({ user, postTags: { with: { tag: true
 
 describe('Subquery operators', () => {
     test('inArray with subquery', async () => {
-        const postsForAlice = orm.select(posts, ['userId'])
-            .where(eq(posts._.columns.userId, aliceId))
+        const postsForAlice = orm.select({ userId: posts.userId }).from(posts)
+            .where(eq(posts.userId, aliceId))
 
-        const result = await orm.select(users)
-            .where(inArray(users._.columns.id, subquery(postsForAlice)))
+        const result = await orm.select().from(users)
+            .where(inArray(users.id, subquery(postsForAlice)))
             .all()
 
-        expect(result.every(r => r.id === aliceId)).toBe(true)
+        expect(result.map((r) => r.id)).toEqual([aliceId])
     })
 
     test('exists() with subquery', async () => {
-        const publishedPostsForUser = orm.select(posts)
-            .where(
-                eq(posts._.columns.userId, aliceId)
-            )
+        const postsForAlice = orm.select().from(posts).where(eq(posts.userId, aliceId))
 
-        const result = await orm.select(users)
-            .where(exists(subquery(publishedPostsForUser)))
+        const result = await orm.select().from(users)
+            .where(exists(subquery(postsForAlice)))
             .all()
 
         expect(result.length).toBeGreaterThan(0)
     })
 })
 
-// ─── Manual JOINs ────────────────────────────────────────────────────────────
+// ─── Self reference ──────────────────────────────────────────────────────────
 
-describe('Self-reference include (quotingMessage)', () => {
+describe('Self-reference relation (quotingMessage)', () => {
     const DB_SELF = 'relations-self-ref.db'
-    let ormSelf: TauriORM
     let dbSelf: MockDatabase
 
     const messages = sqliteTable('_msg', {
-        id: integer('id').primaryKey().autoincrement(),
+        id: integer('id').primaryKey({ autoIncrement: true }),
         text: text('text').notNull(),
         quotingMessageId: integer('quoting_message_id').references(() => messages._.columns.id),
     })
-    defineRelations({ _msg: messages }, (r) => ({
+    const schemaSelf = { _msg: messages }
+    const relationsSelf = defineRelations(schemaSelf, (r) => ({
         _msg: {
             quotingMessage: r.one._msg({ from: r._msg.quotingMessageId, to: r._msg.id }),
         },
     }))
-    const schemaSelf = { _msg: messages }
+    const makeOrm = (d: MockDatabase) => new TauriORM(d, { schema: schemaSelf, relations: relationsSelf })
+    let ormSelf: ReturnType<typeof makeOrm>
 
     beforeAll(async () => {
         removeDb(DB_SELF)
         dbSelf = MockDatabase.open(DB_SELF)
-        ormSelf = new TauriORM(dbSelf, schemaSelf)
+        ormSelf = makeOrm(dbSelf)
         await ormSelf.migrate()
         await ormSelf.insert(messages).values({ text: 'First' }).execute()
         const m2 = await ormSelf.insert(messages).values({ text: 'Reply', quotingMessageId: 1 }).returningFirst()
@@ -286,61 +255,48 @@ describe('Self-reference include (quotingMessage)', () => {
         removeDb(DB_SELF)
     })
 
-    test('include quotingMessage with where/orderBy avoids ambiguous column', async () => {
-        // Previously: "ambiguous column name: conversation_id" when including self-ref + other relations.
-        // Fix: wrap base in subquery when self-ref is included so WHERE/ORDER BY run in single-table context.
-        const rows = await ormSelf
-            .select(messages)
-            .where(eq(messages._.columns.id, 2))
-            .orderBy(messages._.columns.id, 'asc')
-            .include({ quotingMessage: true })
-            .all()
+    test('with quotingMessage + where/orderBy avoids ambiguous column', async () => {
+        const rows = await ormSelf.query._msg.findMany({
+            where: { id: 2 },
+            orderBy: { id: 'asc' },
+            with: { quotingMessage: true },
+        })
         expect(rows).toHaveLength(1)
         expect(rows[0].text).toBe('Reply')
-        // Query runs without "ambiguous column name" error (fix: subquery when self-ref included)
+        expect(rows[0].quotingMessage!.text).toBe('First')
     })
 })
 
-describe('Manual leftJoin()', () => {
-    test('joins users with their posts manually', async () => {
-        const { sql: joinCondition } = { sql: 'posts.user_id = users.id' }
-        // Use eq with column references via sql template
-        const { sql: kysely_sql } = await import('../src/index')
+describe('Manual joins', () => {
+    test('leftJoin users with their posts', async () => {
+        const rows = await orm.select().from(users).leftJoin(posts, eq(posts.userId, users.id)).all()
 
-        const rows = await orm.select(users)
-            .leftJoin(
-                posts,
-                kysely_sql`posts.user_id = users.id`,
-                'posts'
-            )
-            .all()
-
-        expect(rows.length).toBeGreaterThan(0)
+        expect(rows).toHaveLength(3)
+        expect(rows.filter((r) => r.users.id === aliceId).map((r) => r.posts!.title).sort())
+            .toEqual(['Alice Post 1', 'Alice Post 2'])
     })
 
-    test('operator alias argument targets the joined alias', async () => {
-        const rows = await orm.select(users)
-            .innerJoin(posts, sql`${sql.ref('p.user_id')} = ${sql.ref('users.id')}`, 'p')
-            .where(like(posts._.columns.title, 'Alice%', 'p'))
+    test('aliased joined table can be filtered', async () => {
+        const p = alias(posts, 'p')
+        const rows = await orm.select({ title: p.title }).from(users)
+            .innerJoin(p, eq(p.userId, users.id))
+            .where(like(p.title, 'Alice%'))
             .all()
 
         // Alice has 2 posts; Bob's post is filtered out by the aliased LIKE
-        expect(rows.length).toBe(2)
+        expect(rows.map((r) => r.title).sort()).toEqual(['Alice Post 1', 'Alice Post 2'])
     })
 })
 
 describe('Column qualification', () => {
-    test('where on a column shared with an included table is not ambiguous', async () => {
-        const rows = await orm.select(users)
-            .include({ posts: true })
-            .where(gt(users._.columns.id, aliceId))
-            .all()
+    test('where on a column shared with a related table is not ambiguous', async () => {
+        const rows = await orm.query.users.findMany({ with: { posts: true }, where: { id: { gt: aliceId } } })
 
         expect(rows.map((r) => r.id)).toEqual([bobId])
     })
 
     test('orderBy(desc(column)) sorts descending', async () => {
-        const rows = await orm.select(users).orderBy(desc(users._.columns.id)).all()
+        const rows = await orm.select().from(users).orderBy(desc(users.id)).all()
 
         expect(rows.map((r) => r.id)).toEqual([bobId, aliceId])
     })

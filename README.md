@@ -8,9 +8,10 @@ A Drizzle-like TypeScript ORM tailored for Tauri v2's `@tauri-apps/plugin-sql` (
 - **Strict Type Inference:** Full TypeScript type safety with no `any` types - nullable columns, custom types, and required/optional fields are accurately inferred.
 - **Type-Safe Query Builder:** Build SQL queries with TypeScript, ensuring type safety and autocompletion.
 - **Relations Support:** Define and query one-to-one, one-to-many, and many-to-many (via junction tables, Drizzle-style) relationships between tables.
-- **Nested Includes:** Load relations of relations with intuitive nested syntax.
+- **Relational Queries:** Load relations (and relations of relations) with `orm.query.<table>.findMany({ with })`.
 - **Advanced Operators:** Comprehensive set of operators including `ne`, `between`, `notIn`, `ilike`, `startsWith`, `endsWith`, `contains`, and more.
 - **Subquery Support:** Use subqueries in WHERE and SELECT clauses with full type safety.
+- **Drizzle-style Selects:** `db.select().from(users)`, typed partial selections (`db.select({ id: users.id })`), joins with typed result shapes, `alias()` for self-joins, and `union` / `intersect` / `except`.
 - **Aggregate Functions:** Type-safe aggregates like `count`, `sum`, `avg`, `min`, `max`, and SQLite's `groupConcat`.
 - **Query Debugging:** Use `.toSQL()` on any query to inspect generated SQL and parameters.
 - **Safety Features:** Automatic WHERE clause validation for UPDATE/DELETE prevents accidental data loss.
@@ -34,7 +35,7 @@ Make sure the SQL plugin is registered on the Rust side (see Tauri docs).
 
 ```typescript
 import Database from '@tauri-apps/plugin-sql'
-import { TauriORM, sqliteTable, integer, text, defineRelations } from '@type32/tauri-sqlite-orm'
+import { TauriORM, sqliteTable, integer, text, defineRelations, eq } from '@type32/tauri-sqlite-orm'
 
 // Define tables
 const users = sqliteTable('users', {
@@ -73,13 +74,24 @@ const usersWithPosts = await orm.query.users.findMany({
   where: { email: { like: '%@example.com' } },
   with: { posts: { orderBy: { id: 'desc' }, limit: 5 } },
 })
+
+// Query builder: partial selection with a join
+const rows = await orm
+  .select({ name: users.name, title: posts.title })
+  .from(users)
+  .leftJoin(posts, eq(posts.userId, users.id))
+  .all()
+// rows: { name: string; title: string | null }[]
 ```
 
 ### Documentation
 
-- [Many-to-Many Relations Guide](./docs/many-to-many-example.md) - Learn how to implement many-to-many relationships with junction tables
-- [Advanced Queries Guide](./docs/advanced-queries-example.md) - Learn about `.toSQL()`, aggregates, and subqueries
-- [Error Handling and Safety](./docs/error-handling-and-safety.md) - Learn about WHERE validation, increment/decrement, and error handling
+- [Migrating to 1.0](./docs/8.migrating-to-1.0.md) - Breaking changes from 0.x and how to update your code
+- [Selecting Data](./docs/5.querying-data/1.selecting-data.md) - `select().from()`, selections, pagination and utilities
+- [Relational Queries](./docs/6.advanced-topics/11.relational-queries.md) - `orm.query` with nested `with`, filters and ordering
+- [Working with Relations](./docs/6.advanced-topics/1.working-with-relations.md) - One-to-one, one-to-many and many-to-many relations with junction tables
+- [Query Debugging](./docs/6.advanced-topics/8.query-debugging.md) and [Subqueries & Aggregates](./docs/6.advanced-topics/9.subqueries-and-aggregates.md) - `.toSQL()`, aggregates, and subqueries
+- [Error Handling and Safety](./docs/6.advanced-topics/10.error-handling-and-safety.md) - WHERE validation, increment/decrement, and error handling
 
 ### Relations
 
@@ -90,4 +102,4 @@ The ORM uses Drizzle's Relational Queries v2 model: define all relations in one 
 3. **Many-to-Many**: `r.many.<table>({ from: col.through(junctionCol), to: col.through(junctionCol) })` — direct relation through a junction table
 4. **Predefined filters**: `where` on a relation, and `optional: false` for required `one` relations
 
-See the [many-to-many example](./docs/many-to-many-example.md) for detailed usage.
+See [Working with Relations](./docs/6.advanced-topics/1.working-with-relations.md) for detailed usage.

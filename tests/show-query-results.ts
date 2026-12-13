@@ -25,20 +25,20 @@ async function main() {
         { name: 'Alice', email: 'a@x.com', age: 30, isActive: true, role: 'admin' },
         { name: 'Bob', email: 'b@x.com', age: 25, isActive: true, role: 'user' },
     ]).execute()
-    const [alice] = await orm.select(users).where(eq(users._.columns.email, 'a@x.com')).all()
+    const [alice] = await orm.select().from(users).where(eq(users._.columns.email, 'a@x.com')).all()
     await orm.insert(posts).values([
         { title: 'Post 1', content: 'c1', userId: alice!.id, views: 10, published: true },
         { title: 'Post 2', content: 'c2', userId: alice!.id, views: 20, published: false },
     ]).execute()
 
-    const usersWithPosts = await orm.select(users).include({ posts: true }).all()
+    const usersWithPosts = await orm.query.users.findMany({ with: { posts: true } })
     console.log(JSON.stringify(usersWithPosts, null, 2))
 
     console.log('\n' + '═'.repeat(60))
     console.log('2. Basic schema: posts with user (many-to-one)')
     console.log('═'.repeat(60))
 
-    const postsWithUser = await orm.select(posts).include({ user: true }).all()
+    const postsWithUser = await orm.query.posts.findMany({ with: { user: true } })
     console.log(JSON.stringify(postsWithUser, null, 2))
 
     db.close()
@@ -72,7 +72,7 @@ async function main() {
         issueId: iss!.id,
     }).execute()
 
-    const papersWithIssueAndVolume = await prodOrm.select(paper).include({
+    const papersWithIssueAndVolume = await prodOrm.query.paper.findMany({ with: {
         issue: {
             columns: { id: true, title: true, issueNumber: true },
             with: {
@@ -81,7 +81,7 @@ async function main() {
                 },
             },
         },
-    }).all()
+    } })
 
     console.log(JSON.stringify(papersWithIssueAndVolume, (_, v) =>
         v instanceof Date ? v.toISOString() : v
@@ -99,19 +99,17 @@ async function main() {
     await orm2.migrate()
     const { tags, postTags } = await import('./helpers/schema')
     await orm2.insert(users).values({ name: 'A', email: 'a@m2m.com', isActive: true, role: 'user' }).execute()
-    const [u] = await orm2.select(users).where(eq(users._.columns.email, 'a@m2m.com')).all()
+    const [u] = await orm2.select().from(users).where(eq(users._.columns.email, 'a@m2m.com')).all()
     await orm2.insert(posts).values({ title: 'P1', content: 'c', userId: u!.id, views: 0, published: true }).execute()
-    const [p] = await orm2.select(posts).where(eq(posts._.columns.title, 'P1')).all()
+    const [p] = await orm2.select().from(posts).where(eq(posts._.columns.title, 'P1')).all()
     await orm2.insert(tags).values([{ name: 'js' }, { name: 'ts' }]).execute()
-    const [t1, t2] = await orm2.select(tags).all()
+    const [t1, t2] = await orm2.select().from(tags).all()
     await orm2.insert(postTags).values([
         { postId: p!.id, tagId: t1!.id },
         { postId: p!.id, tagId: t2!.id },
     ]).execute()
 
-    const postsWithTags = await orm2.select(posts)
-        .include({ postTags: { with: { tag: true } } })
-        .all()
+    const postsWithTags = await orm2.query.posts.findMany({ with: { postTags: { with: { tag: true } } } })
 
     console.log(JSON.stringify(postsWithTags, null, 2))
 

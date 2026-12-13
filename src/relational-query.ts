@@ -7,8 +7,7 @@
  */
 import { sql, type Expression } from 'kysely'
 import type { AnyTable, InferSelectModel, RelationConfig } from './types'
-import type { SelectQueryBuilder } from './builders'
-import { primaryKeyColumnKeys, selectedColumnKeys } from './builders/select'
+import { primaryKeyColumnKeys, selectedColumnKeys, type IncludeSpec, type RelationalSelect } from './builders/relational-select'
 import { columnRefs, compileFilter, type ColumnRefs, type SQLFilter } from './filters'
 import type { RelationsValue } from './relations-v2'
 import type { ApplyColumns, GetRelationsForTable, InferRelationFields, RelationsByTable, WithShape } from './relational-types'
@@ -81,14 +80,12 @@ export type RelationalQuery<TSchema extends Record<string, AnyTable>, TRelations
     [K in keyof TSchema]: TableQuery<TSchema[K], RelationsByName<TSchema, TRelations>>
 }
 
-interface QueryHost {
-    select<T extends AnyTable>(table: T, columns?: (keyof T['_']['columns'])[]): SelectQueryBuilder<T, any>
-}
+/** Starts the internal select for a table; `columns` undefined selects all. */
+type NewSelect = (table: AnyTable, columns: string[] | undefined) => RelationalSelect<AnyTable>
 
 type AnyFindConfig = FindManyConfig<AnyTable, RelationsByTable>
 type AnyRelationWith = RelationWithConfig<AnyTable, RelationsByTable>
 type Row = Record<string, unknown>
-type IncludeSpec = Parameters<SelectQueryBuilder<AnyTable, any>['include']>[0]
 
 /** Convert `with` into the select builder's include shape (object filters become join conditions). */
 function toInclude(table: AnyTable, spec: Record<string, unknown>, relationsOf: RelationsLookup): IncludeSpec {
@@ -157,12 +154,12 @@ function postProcess(rows: Row[], table: AnyTable, spec: Record<string, unknown>
     }
 }
 
-function buildQuery(host: QueryHost, table: AnyTable, config: AnyFindConfig, relationsOf: RelationsLookup): SelectQueryBuilder<AnyTable, any> {
+function buildQuery(newSelect: NewSelect, table: AnyTable, config: AnyFindConfig, relationsOf: RelationsLookup): RelationalSelect<AnyTable> {
     const requested = selectedColumnKeys(table, config.columns)
     const hasWith = Object.values(config.with ?? {}).some(Boolean)
     // Relation rows are grouped by the root's primary key, so select it even when not requested
     const selected = hasWith ? [...new Set([...requested, ...primaryKeyColumnKeys(table)])] : requested
-    let builder = host.select(table, selected.length === Object.keys(table._.columns).length ? undefined : selected)
+    let builder = newSelect(table, selected.length === Object.keys(table._.columns).length ? undefined : selected)
 
     if (config.where) builder = builder.where(compileFilter(config.where, table, table._.name, relationsOf))
     if (typeof config.orderBy === 'function') {
@@ -204,7 +201,7 @@ function finish(rows: Row[], table: AnyTable, config: AnyFindConfig, relationsOf
 
 /** Build `orm.query` for a schema. */
 export function createRelationalQuery<TSchema extends Record<string, AnyTable>, TRelations extends RelationsValue>(
-    host: QueryHost,
+    newSelect: NewSelect,
     schema: TSchema,
     relationsOf: RelationsLookup
 ): RelationalQuery<TSchema, TRelations> {
@@ -212,9 +209,9 @@ export function createRelationalQuery<TSchema extends Record<string, AnyTable>, 
     for (const [key, table] of Object.entries(schema)) {
         query[key] = {
             findMany: async (config: AnyFindConfig = {}) =>
-                finish((await buildQuery(host, table, config, relationsOf).all()) as Row[], table, config, relationsOf) as never,
+                finish((await buildQuery(newSelect, table, config, relationsOf).all()) as Row[], table, config, relationsOf) as never,
             findFirst: async (config: AnyFindConfig = {}) => {
-                const row = await buildQuery(host, table, config, relationsOf).get()
+                const row = await buildQuery(newSelect, table, config, relationsOf).get()
                 return row ? (finish([row as Row], table, config, relationsOf)[0] as never) : undefined
             },
         }

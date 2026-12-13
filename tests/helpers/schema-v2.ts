@@ -16,7 +16,7 @@ import { MockDatabase } from './mock-db'
 // ─── Tables ──────────────────────────────────────────────────────────────────
 
 export const users = sqliteTable('users', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     name: text('name').notNull(),
     email: text('email').notNull().unique(),
     age: integer('age'),
@@ -32,7 +32,7 @@ export const users = sqliteTable('users', {
 })
 
 export const posts = sqliteTable('posts', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     title: text('title').notNull(),
     content: text('content').notNull(),
     userId: integer('user_id').notNull().references(() => users.id),
@@ -41,7 +41,7 @@ export const posts = sqliteTable('posts', {
 })
 
 export const tags = sqliteTable('tags', {
-    id: integer('id').primaryKey().autoincrement(),
+    id: integer('id').primaryKey({ autoIncrement: true }),
     name: text('name').notNull().unique(),
 })
 

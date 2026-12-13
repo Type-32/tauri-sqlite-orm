@@ -38,7 +38,7 @@ let orm: TauriORM
 beforeAll(async () => {
     removeDb(DB_PATH)
     db = MockDatabase.open(DB_PATH)
-    orm = new TauriORM(db, { authors, books })
+    orm = new TauriORM(db, { schema: { authors, books } })
     await orm.migrate()
 })
 
@@ -64,7 +64,7 @@ describe('table definition', () => {
     test('a spread column bundle gets its own copy per table', async () => {
         expect(authors.createdAt).not.toBe(books.createdAt)
         expect(books.createdAt._.name).toBe('createdAt')
-        expect(orm.select(books).where(eq(books.createdAt, new Date(0))).toSQL().sql).toContain('"books"."createdAt"')
+        expect(orm.select().from(books).where(eq(books.createdAt, new Date(0))).toSQL().sql).toContain('"books"."createdAt"')
     })
 
     test('"_" is a reserved column key', () => {
@@ -87,7 +87,7 @@ describe('DDL and runtime behavior', () => {
     })
 
     test('generated columns are computed and read back', async () => {
-        const book = await orm.select(books).where(eq(books.title, 'dune')).first()
+        const book = await orm.select().from(books).where(eq(books.title, 'dune')).first()
         expect(book!.titleUpper).toBe('DUNE')
         expect(book!.titleLen).toBe(4)
     })
@@ -111,10 +111,10 @@ describe('DDL and runtime behavior', () => {
             ...books._.columns,
             titleLower: text().generatedAlwaysAs(sql`lower(${sql.ref('title')})`),
         })
-        const orm2 = new TauriORM(db, { authors, books: books2 })
+        const orm2 = new TauriORM(db, { schema: { authors, books: books2 } })
         expect((await orm2.checkMigration()).changes.columnsToAdd).toEqual([{ table: 'books', column: 'titleLower' }])
         await orm2.migrate()
-        expect((await orm2.select(books2).first())!.titleLower).toBe('dune')
+        expect((await orm2.select().from(books2).first())!.titleLower).toBe('dune')
     })
 
     test('values and columns interpolated into schema SQL are inlined', async () => {
@@ -122,13 +122,13 @@ describe('DDL and runtime behavior', () => {
             n: integer().default(sql`(${5} * 2)`),
             s: text().default(sql`(${"it's"})`),
         })
-        const ormT = new TauriORM(db, { t })
+        const ormT = new TauriORM(db, { schema: { t } })
         await ormT.migrate()
         await ormT.insert(t).values({}).execute()
-        expect(await ormT.select(t).first()).toEqual({ n: 10, s: "it's" })
+        expect(await ormT.select().from(t).first()).toEqual({ n: 10, s: "it's" })
 
         const bad = sqliteTable('bad_default', { n: integer().default(sql`(${[1, 2]})`) })
-        await expect(new TauriORM(db, { bad }).migrate()).rejects.toThrow(MigrationError)
+        await expect(new TauriORM(db, { schema: { bad } }).migrate()).rejects.toThrow(MigrationError)
     })
 })
 

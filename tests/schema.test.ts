@@ -58,24 +58,24 @@ describe('migrate() — add column to existing table', () => {
     test('adds new nullable column without data loss', async () => {
         // Step 1: create schema WITHOUT bio column
         const v1 = sqliteTable('people', {
-            id: integer('id').primaryKey().autoincrement(),
+            id: integer('id').primaryKey({ autoIncrement: true }),
             name: text('name').notNull(),
         })
         db = MockDatabase.open(DB2)
-        const orm1 = new TauriORM(db, { people: v1 })
+        const orm1 = new TauriORM(db, { schema: { people: v1 } })
         await orm1.migrate()
         await orm1.insert(v1).values({ name: 'Alice' }).execute()
 
         // Step 2: add bio column with default
         const v2 = sqliteTable('people', {
-            id: integer('id').primaryKey().autoincrement(),
+            id: integer('id').primaryKey({ autoIncrement: true }),
             name: text('name').notNull(),
             bio: text('bio').default(''),
         })
-        const orm2 = new TauriORM(db, { people: v2 })
+        const orm2 = new TauriORM(db, { schema: { people: v2 } })
         await orm2.migrate()
 
-        const rows = await orm2.select(v2).all()
+        const rows = await orm2.select().from(v2).all()
         expect(rows).toHaveLength(1)
         expect(rows[0].name).toBe('Alice')
         expect(rows[0].bio).toBe('')
@@ -93,7 +93,7 @@ describe('checkMigration() — diff preview', () => {
 
     test('reports tables to create on empty database', async () => {
         db = MockDatabase.open(DB3)
-        const orm = new TauriORM(db, schema)
+        const orm = new TauriORM(db, { schema })
         const { changes } = await orm.checkMigration()
         expect(changes.tablesToCreate).toContain('users')
         expect(changes.tablesToCreate).toContain('posts')
@@ -101,7 +101,7 @@ describe('checkMigration() — diff preview', () => {
     })
 
     test('reports no changes after migrate()', async () => {
-        const orm = new TauriORM(db, schema)
+        const orm = new TauriORM(db, { schema })
         await orm.migrate()
         const { changes } = await orm.checkMigration()
         expect(changes.tablesToCreate).toHaveLength(0)
@@ -120,7 +120,7 @@ describe('isSchemaDirty() and migrateIfDirty()', () => {
 
     test('dirty on fresh database, clean after migrateIfDirty()', async () => {
         db = MockDatabase.open(DB4)
-        const orm = new TauriORM(db, schema)
+        const orm = new TauriORM(db, { schema })
 
         const before = await orm.isSchemaDirty()
         expect(before.dirty).toBe(true)
@@ -134,11 +134,11 @@ describe('isSchemaDirty() and migrateIfDirty()', () => {
 
     test('references with onDelete cascade are emitted in migration', async () => {
         const cascadeTable = sqliteTable('_cascade_test', {
-            id: integer('id').primaryKey().autoincrement(),
+            id: integer('id').primaryKey({ autoIncrement: true }),
             refId: integer('ref_id')
                 .references(() => users._.columns.id, { onDelete: 'cascade', onUpdate: 'restrict' }),
         })
-        const ormCascade = new TauriORM(db, { ...schema, _cascade_test: cascadeTable })
+        const ormCascade = new TauriORM(db, { schema: { ...schema, _cascade_test: cascadeTable } })
         await ormCascade.migrate()
         const info = await db.select<any[]>(`PRAGMA table_info('_cascade_test')`)
         const refCol = info.find((c: any) => c.name === 'ref_id')
@@ -154,11 +154,11 @@ describe('isSchemaDirty() and migrateIfDirty()', () => {
 
     test('references() getter allows self-reference (e.g. messages.quotingMessageId)', async () => {
         const messages = sqliteTable('_self_ref_messages', {
-            id: integer('id').primaryKey().autoincrement(),
+            id: integer('id').primaryKey({ autoIncrement: true }),
             text: text('text').notNull(),
             quotingMessageId: integer('quoting_message_id').references(() => messages._.columns.id),
         })
-        const ormSelfRef = new TauriORM(db, { ...schema, _self_ref_messages: messages })
+        const ormSelfRef = new TauriORM(db, { schema: { ...schema, _self_ref_messages: messages } })
         await ormSelfRef.migrate()
         expect(await ormSelfRef.doesTableExist('_self_ref_messages')).toBe(true)
         const createSql = await db.select<any[]>(
@@ -169,7 +169,7 @@ describe('isSchemaDirty() and migrateIfDirty()', () => {
     })
 
     test('migrateIfDirty() returns false when already in sync', async () => {
-        const orm = new TauriORM(db, schema)
+        const orm = new TauriORM(db, { schema })
         expect(await orm.migrateIfDirty()).toBe(false)
     })
 })
@@ -185,23 +185,23 @@ describe('migrate() — recreate table when column definition changes', () => {
 
     test('recreates table and preserves data for compatible columns', async () => {
         const v1 = sqliteTable('items', {
-            id: integer('id').primaryKey().autoincrement(),
+            id: integer('id').primaryKey({ autoIncrement: true }),
             label: text('label').notNull(),
         })
         db = MockDatabase.open(DB5)
-        const orm1 = new TauriORM(db, { items: v1 })
+        const orm1 = new TauriORM(db, { schema: { items: v1 } })
         await orm1.migrate()
         await orm1.insert(v1).values({ label: 'first' }).execute()
 
         // Make label nullable — triggers table recreation
         const v2 = sqliteTable('items', {
-            id: integer('id').primaryKey().autoincrement(),
+            id: integer('id').primaryKey({ autoIncrement: true }),
             label: text('label'),
         })
-        const orm2 = new TauriORM(db, { items: v2 })
+        const orm2 = new TauriORM(db, { schema: { items: v2 } })
         await orm2.migrate()
 
-        const rows = await orm2.select(v2).all()
+        const rows = await orm2.select().from(v2).all()
         expect(rows).toHaveLength(1)
         expect(rows[0].label).toBe('first')
     })

@@ -47,7 +47,7 @@ export interface BatchStatement {
 
 /**
  * Type assertion for @tauri-apps/plugin-sql Database when TS reports
- * structural incompatibility. Use: new TauriORM(asTauriDatabase(db), schema)
+ * structural incompatibility. Use: new TauriORM(asTauriDatabase(db), { schema, relations })
  */
 export function asTauriDatabase(db: {
     select<T>(query: string, bindValues?: unknown[]): Promise<T>

@@ -6,12 +6,11 @@
 
 import { AnySQLiteColumn, AnyTable, RelationConfig, ThroughRef } from './types'
 import { Table } from './orm'
-import type { Condition } from './operators'
 import { compileFilter, type SQLFilter } from './filters'
 import { RelationError } from './errors'
 
-/** Predefined filter on the related table: an object filter (`{ published: true }`) or, deprecated, `(alias) => Condition`. */
-export type RelationWhere<T extends AnyTable = AnyTable> = SQLFilter<T> | ((alias: string) => Condition)
+/** Predefined filter on the related table, as an object filter: `{ published: true }`. */
+export type RelationWhere<T extends AnyTable = AnyTable> = SQLFilter<T>
 
 /** Set on every relation by defineRelations(). */
 interface Resolution {
@@ -204,7 +203,7 @@ function foreignKeyLinks(child: AnyTable, parent: AnyTable): { from: AnySQLiteCo
 }
 
 function toWhere(foreign: AnyTable, where: RelationWhere | undefined): RelationConfig['where'] {
-    if (!where || typeof where === 'function') return where
+    if (!where) return undefined
     // Only the related table's columns: relation keys inside a relation's own filter aren't resolvable here
     return (alias) => compileFilter(where, foreign, alias, () => ({}))
 }
@@ -256,9 +255,6 @@ function resolveMany(rel: ManyRelation, all: (OneRelation | ManyRelation)[]): Re
  * `new TauriORM(db, { schema, relations })`. Join columns are resolved here: omitted from/to are inferred
  * from foreign keys or the matching reverse relation, and ambiguity throws a `RelationError`.
  *
- * Relations are also attached to the tables themselves; that's only used by the deprecated
- * `new TauriORM(db, schema)` form and will be removed in the next major.
- *
  * @example
  * ```ts
  * export const relations = defineRelations(schema, (r) => ({
@@ -289,7 +285,6 @@ export function defineRelations<
     // one() first: many() may be inferred from its reverse one()
     for (const rel of all) if (rel instanceof OneRelation) rel.resolved = resolveOne(rel)
     for (const rel of all) if (rel instanceof ManyRelation) rel.resolved = resolveMany(rel, all)
-    for (const rel of all) rel.source!._.relations[rel.name!] = rel.resolved!
     return result
 }
 

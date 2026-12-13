@@ -1,12 +1,56 @@
-import { Expression, Kysely, QueryCreator, sql, SqlBool } from 'kysely'
-import { and, Condition } from '../operators'
-import { AnySQLiteColumn, AnyTable, InferSelectModel, RelationConfig } from '../types'
-import { deserializeValue, displayParameters } from '../serialization'
+// db.select() / db.select({ ... }).from(table): Drizzle-style selects with typed partial selections and joins.
+import { Expression, isExpression, Kysely, QueryCreator, sql } from 'kysely'
+import { and, type Condition } from '../operators'
+import type { AnySQLiteColumn, AnyTable, ExtractColumnType, InferSelectModel } from '../types'
+import { columnRef, deserializeValue, displayParameters, isColumn, isTable } from '../serialization'
 import { QueryBuilderError } from '../errors'
 import type { Placeholder } from '../placeholder'
 import { runCompiled, type PlaceholderValues } from './query-base'
 
-type SetOperator = 'union' | 'unionAll' | 'intersect' | 'except'
+/** A selection field: a column, a table (all its columns, nested), a `sql` expression, or a nested object of fields. */
+export type SelectionField = AnySQLiteColumn | AnyTable | Expression<unknown> | SelectionRecord
+export interface SelectionRecord {
+    [key: string]: SelectionField
+}
+
+type Simplify<T> = { [K in keyof T]: T[K] } & {}
+/** The table a column belongs to (type-level brand set by sqliteTable()); `unknown` when not branded. */
+type TableOf<F> = F extends { readonly '~table'?: infer N } ? N : unknown
+/** `never` when a column carries two brands (a view's column re-branded): treated as never nullable. */
+type OrNull<V, TTable, TNullable extends string> = [TTable] extends [never] ? V : TTable extends TNullable ? V | null : V
+
+/** True when every field is a column of a table that may be missing from the row (outer joins). */
+type AllFromNullable<F extends SelectionRecord, TNullable extends string> = {
+    [K in keyof F]: F[K] extends AnySQLiteColumn ? (TableOf<F[K]> extends TNullable ? true : false) : false
+}[keyof F]
+
+type FieldResult<F, TNullable extends string> = F extends AnySQLiteColumn
+    ? OrNull<ExtractColumnType<F>, TableOf<F>, TNullable>
+    : F extends AnyTable
+      ? OrNull<InferSelectModel<F>, F['_']['name'], TNullable>
+      : F extends Expression<infer V>
+        ? V
+        : F extends SelectionRecord
+          ? AllFromNullable<F, TNullable> extends true
+              ? Simplify<{ [K in keyof F]: FieldResult<F[K], never> }> | null
+              : Simplify<{ [K in keyof F]: FieldResult<F[K], TNullable> }>
+          : never
+
+/**
+ * Row type: a selection maps field by field; `select()` without one gives the base table's row, or, after joins,
+ * `{ [tableName]: row }` with outer-joined tables nullable.
+ */
+export type SelectResult<
+    TSelection extends SelectionRecord | undefined,
+    TBase extends AnyTable,
+    TTables extends Record<string, AnyTable>,
+    TNullable extends string,
+    THasJoins extends boolean,
+> = TSelection extends SelectionRecord
+    ? Simplify<{ [K in keyof TSelection]: FieldResult<TSelection[K], TNullable> }>
+    : THasJoins extends true
+      ? Simplify<{ [K in keyof TTables]: OrNull<InferSelectModel<TTables[K]>, K, TNullable> }>
+      : InferSelectModel<TBase>
 
 /** A select compiled once; `execute` / `all` return rows, `get` the first row. */
 export interface PreparedSelect<TRow> {
@@ -15,655 +59,305 @@ export interface PreparedSelect<TRow> {
     get(values?: PlaceholderValues): Promise<TRow | undefined>
 }
 
-const setOperation =
-    (operator: SetOperator) =>
-    <Q extends SelectQueryBuilder<any, any>>(first: Q, ...rest: SelectQueryBuilder<any, any>[]): Q => {
-        for (const query of rest) first[operator](query)
-        return first
+type JoinType = 'leftJoin' | 'innerJoin' | 'rightJoin' | 'fullJoin' | 'crossJoin'
+type SetOperator = 'union' | 'unionAll' | 'intersect' | 'except'
+type AnySelect = SelectQuery<any, any, any, any, any>
+
+interface Leaf {
+    path: string[]
+    expr: Expression<unknown>
+    /** Converts the raw value (a column, or an aggregate's `mapWith`). */
+    column?: AnySQLiteColumn
+    /** Name of the table a selected column comes from. */
+    table?: string
+}
+/** A nested object in the result; set to null when all its fields are columns of missing outer-joined tables. */
+interface Group {
+    path: string[]
+    leaves: number[]
+}
+
+const fromClause = (table: AnyTable) => (table._.alias ? `${table._.alias} as ${table._.name}` : table._.name)
+
+function flatten(selection: SelectionRecord, path: string[], leaves: Leaf[], groups: Group[]): void {
+    for (const [key, field] of Object.entries(selection)) {
+        const fieldPath = [...path, key]
+        if (isColumn(field)) {
+            leaves.push({ path: fieldPath, expr: columnRef(field), column: field, table: field.__table!._.name })
+        } else if (isExpression(field)) {
+            const mapWith = 'mapWith' in field && isColumn(field.mapWith) ? field.mapWith : undefined
+            leaves.push({ path: fieldPath, expr: field, column: mapWith })
+        } else {
+            const start = leaves.length
+            flatten(isTable(field) ? field._.columns : (field as SelectionRecord), fieldPath, leaves, groups)
+            groups.push({ path: fieldPath, leaves: Array.from({ length: leaves.length - start }, (_, i) => start + i) })
+        }
     }
+}
 
-/** Standalone set operations: `union(a, b, c)` is `a.union(b).union(c)`. */
-export const union = setOperation('union')
-export const unionAll = setOperation('unionAll')
-export const intersect = setOperation('intersect')
-export const except = setOperation('except')
-
-/** Map DB column names to TypeScript property names for a table */
-function getDbNameToTsName(table: AnyTable): Record<string, string> {
-    const map: Record<string, string> = {}
-    for (const [tsName, col] of Object.entries(table._.columns)) {
-        map[col._.name] = tsName
+function setPath(target: Record<string, unknown>, path: string[], value: unknown): void {
+    let current = target
+    for (const key of path.slice(0, -1)) {
+        current[key] ??= {}
+        current = current[key] as Record<string, unknown>
     }
-    return map
+    current[path[path.length - 1]] = value
 }
 
-/** Normalize result key - SQLite may return quoted aliases like "users.id" or """users.id""" */
-function normalizeRowKey(key: string): string {
-    let k = key
-    while (k.length >= 2 && k[0] === '"' && k[k.length - 1] === '"') {
-        k = k.slice(1, -1)
-    }
-    return k
-}
-
-/**
- * Column keys picked by a `columns` selection (Drizzle semantics): an array or `{ k: true }` keeps only those keys;
- * an object of only `false` values drops those keys; no selection keeps all.
- */
-export function selectedColumnKeys(table: AnyTable, columns: string[] | Record<string, boolean | undefined> | undefined): string[] {
-    const all = Object.keys(table._.columns)
-    if (!columns) return all
-    if (Array.isArray(columns)) return all.filter((k) => columns.includes(k))
-    const included = Object.entries(columns).filter(([, v]) => v).map(([k]) => k)
-    return included.length > 0
-        ? all.filter((k) => included.includes(k))
-        : all.filter((k) => columns[k] !== false)
-}
-
-/** Primary-key column keys; included in every relation selection for row deduplication. */
-export function primaryKeyColumnKeys(table: AnyTable): string[] {
-    const pkConstraint = table._.extra.find((e) => e.kind === 'primaryKey')
-    return Object.entries(table._.columns)
-        .filter(([, c]) => (pkConstraint ? pkConstraint.columns.includes(c) : c.options.primaryKey))
-        .map(([k]) => k)
-}
-
-/** Resolve which columns to select for a relation. Always includes primary keys for deduplication. */
-function resolveRelationColumns(table: AnyTable, include: NestedInclude): AnySQLiteColumn[] {
-    const keys = new Set([
-        ...selectedColumnKeys(table, typeof include === 'object' ? include.columns : undefined),
-        ...primaryKeyColumnKeys(table),
-    ])
-    return Object.entries(table._.columns)
-        .filter(([key]) => keys.has(key))
-        .map(([, col]) => col)
-}
-
-type NestedInclude = boolean | {
-    columns?: string[] | Record<string, boolean | undefined>
-    with?: Record<string, NestedInclude>
-    /** Predefined filter applied to the joined relation (receives the joined alias). */
-    where?: (alias: string) => Condition
-}
-
-type ExtractRelationNames<T extends AnyTable> = T['_']['relations'] extends Record<string, any>
-    ? keyof T['_']['relations'] & string
-    : never
-
-type IncludeRelations<T extends AnyTable> = T['_']['relations'] extends Record<string, any>
-    ? Partial<Record<ExtractRelationNames<T>, NestedInclude>>
-    : Record<string, never>
-
-export class SelectQueryBuilder<
-    TTable extends AnyTable,
-    TSelectedColumns extends (keyof TTable['_']['columns'])[] | undefined = undefined
-> {
-    private _builder: any
-    private _table: TTable
-    private _columns?: TSelectedColumns
-    private _includeRelations: IncludeRelations<TTable> = {} as IncludeRelations<TTable>
-    private _manualJoins: Array<{
-        type: 'leftJoin' | 'innerJoin' | 'rightJoin' | 'fullJoin' | 'crossJoin'
-        table: AnyTable
-        condition?: Expression<SqlBool>
-        alias: string
-    }> = []
-    private _isDistinct = false
-    private _includedColumnAliases: string[] = []
-    private _hasLimit = false
-    private _hasOffset = false
-    private _rootAlias = ''
-    /** Joins/extras are added to `_builder` once; toSQL() and execute() may both trigger it. */
-    private _applied = false
-    private _extras?: (rootAlias: string) => Record<string, Expression<unknown>>
-    /** Applied when the query is finalized, so a column orderBy can refer to a compound select's output names. */
-    private _orderBy: { by: AnySQLiteColumn | Expression<unknown>; direction?: 'asc' | 'desc' }[] = []
-    private _orderApplied = false
-    private _setOps: { operator: SetOperator; query: SelectQueryBuilder<any, any> }[] = []
-
+export class SelectBuilder<TSelection extends SelectionRecord | undefined> {
     constructor(
         private readonly kysely: Kysely<any>,
-        table: TTable,
-        columns?: TSelectedColumns,
-        /** Relations of a table, from the ORM instance (`{ relations }`) or, deprecated, attached by defineRelations(). */
-        private readonly relationsOf: (table: AnyTable) => Record<string, RelationConfig> = (t) => t._.relations,
-        /** Builds the query; differs from `kysely` (which runs it) when CTEs are attached via `$with()`. */
-        private readonly creator: QueryCreator<any> = kysely
+        private readonly creator: QueryCreator<any>,
+        private readonly selection: TSelection,
+        private readonly distinct: boolean
     ) {
-        this._table = table
-        this._columns = columns
-
-        const selected = columns
-            ? columns.map((c) => table._.columns[c as string])
-            : Object.values(table._.columns)
-
-        const colSelections = selected.map(
-            (col) => `${table._.name}.${col._.name} as "${table._.name}.${col._.name}"`
-        )
-        this._includedColumnAliases = colSelections
-
-        this._builder = creator.selectFrom(table._.name).select(colSelections as any)
-    }
-
-    /** Drizzle compatibility: builders are already reusable for conditional chaining. */
-    $dynamic(): this {
-        return this
-    }
-
-    distinct(): this {
-        this._isDistinct = true
-        this._builder = this._builder.distinct()
-        return this
-    }
-
-    where(condition: Condition): this {
-        this._builder = this._builder.where(condition)
-        return this
-    }
-
-    /** `orderBy(column, 'desc')` or `orderBy(desc(column))`; an expression keeps its own direction unless one is passed. */
-    orderBy(column: AnySQLiteColumn | Expression<any>, direction?: 'asc' | 'desc'): this {
-        this._orderBy.push({ by: column, direction })
-        return this
-    }
-
-    private applyOrderBy(): void {
-        if (this._orderApplied) return
-        this._orderApplied = true
-        for (const { by, direction } of this._orderBy) {
-            if ('toOperationNode' in by) {
-                this._builder = direction ? this._builder.orderBy(by, direction) : this._builder.orderBy(by)
-                continue
-            }
-            const table = by.__table?._.name ?? this._table._.name
-            // A compound select (union, …) can only be ordered by its output names, which are the projection
-            // aliases including their quote characters (`"users.name"`)
-            const target = this._setOps.length > 0 ? sql.id(`"${table}.${by._.name}"`) : sql.ref(`${table}.${by._.name}`)
-            this._builder = this._builder.orderBy(target, direction ?? 'asc')
+        if (isTable(selection)) {
+            throw new QueryBuilderError('select(table) was removed in 1.0: use select().from(table), or select({ ...fields }).from(table)')
         }
     }
 
+    from<T extends AnyTable>(table: T): SelectQuery<TSelection, T, { [K in T['_']['name']]: T }, never, false> {
+        return new SelectQuery(this.kysely, this.creator, this.selection, this.distinct, table)
+    }
+}
+
+export class SelectQuery<
+    TSelection extends SelectionRecord | undefined,
+    TBase extends AnyTable,
+    TTables extends Record<string, AnyTable>,
+    TNullable extends string,
+    THasJoins extends boolean,
+> {
+    private joins: { type: JoinType; table: AnyTable; on?: Condition }[] = []
+    /** Tables whose columns may be NULL because of outer joins (tracked like TNullable). */
+    private nullable = new Set<string>()
+    private conditions: Condition[] = []
+    private groupings: Expression<unknown>[] = []
+    private havingCondition?: Condition
+    private ordering: { by: AnySQLiteColumn | Expression<unknown>; direction?: 'asc' | 'desc' }[] = []
+    private limitValue?: number | Placeholder
+    private offsetValue?: number | Placeholder
+    private setOps: { operator: SetOperator; query: AnySelect }[] = []
+
+    constructor(
+        private readonly kysely: Kysely<any>,
+        private readonly creator: QueryCreator<any>,
+        private readonly selection: TSelection,
+        private readonly distinct: boolean,
+        private readonly base: TBase
+    ) {}
+
+    private join(type: JoinType, table: AnyTable, on?: Condition) {
+        if (type === 'rightJoin' || type === 'fullJoin') {
+            this.nullable.add(this.base._.name)
+            for (const join of this.joins) this.nullable.add(join.table._.name)
+        }
+        if (type === 'leftJoin' || type === 'fullJoin') this.nullable.add(table._.name)
+        this.joins.push({ type, table, on })
+        // Same builder, with the join recorded in its type parameters
+        return this as unknown
+    }
+
+    leftJoin<T extends AnyTable>(table: T, on: Condition) {
+        return this.join('leftJoin', table, on) as SelectQuery<TSelection, TBase, TTables & { [K in T['_']['name']]: T }, TNullable | T['_']['name'], true>
+    }
+
+    innerJoin<T extends AnyTable>(table: T, on: Condition) {
+        return this.join('innerJoin', table, on) as SelectQuery<TSelection, TBase, TTables & { [K in T['_']['name']]: T }, TNullable, true>
+    }
+
+    /** RIGHT JOIN (SQLite ≥ 3.39): the tables joined so far become nullable. */
+    rightJoin<T extends AnyTable>(table: T, on: Condition) {
+        return this.join('rightJoin', table, on) as SelectQuery<TSelection, TBase, TTables & { [K in T['_']['name']]: T }, keyof TTables & string, true>
+    }
+
+    /** FULL OUTER JOIN (SQLite ≥ 3.39): every table becomes nullable. */
+    fullJoin<T extends AnyTable>(table: T, on: Condition) {
+        return this.join('fullJoin', table, on) as SelectQuery<TSelection, TBase, TTables & { [K in T['_']['name']]: T }, (keyof TTables & string) | T['_']['name'], true>
+    }
+
+    crossJoin<T extends AnyTable>(table: T) {
+        return this.join('crossJoin', table) as SelectQuery<TSelection, TBase, TTables & { [K in T['_']['name']]: T }, TNullable, true>
+    }
+
+    /** Multiple calls are ANDed. */
+    where(condition: Condition): this {
+        this.conditions.push(condition)
+        return this
+    }
+
+    groupBy(...items: (AnySQLiteColumn | Expression<unknown>)[]): this {
+        this.groupings.push(...items.map((item) => (isColumn(item) ? columnRef(item) : item)))
+        return this
+    }
+
+    /** `having(gt(count(), 1))`, or `having(({ n }) => gt(n, 1))` with the selection's fields. */
+    having(condition: Condition | ((fields: TSelection extends SelectionRecord ? TSelection : TBase['_']['columns']) => Condition)): this {
+        this.havingCondition =
+            typeof condition === 'function' ? condition((this.selection ?? this.base._.columns) as never) : condition
+        return this
+    }
+
+    /** `orderBy(users.name)`, `orderBy(users.name, 'desc')`, `orderBy(desc(users.createdAt), users.id)`. */
+    orderBy(...items: (AnySQLiteColumn | Expression<unknown> | 'asc' | 'desc')[]): this {
+        for (const item of items) {
+            if (item === 'asc' || item === 'desc') {
+                const last = this.ordering[this.ordering.length - 1]
+                if (last) last.direction = item
+            } else {
+                this.ordering.push({ by: item })
+            }
+        }
+        return this
+    }
+
     limit(count: number | Placeholder): this {
-        this._hasLimit = true
-        this._builder = this._builder.limit(count)
+        this.limitValue = count
         return this
     }
 
     offset(count: number | Placeholder): this {
-        this._hasOffset = true
-        this._builder = this._builder.offset(count)
+        this.offsetValue = count
         return this
     }
 
-    /** Compound select: rows come back shaped like this query's table (columns are matched by position). */
-    union(query: SelectQueryBuilder<any, any>): this {
-        this._setOps.push({ operator: 'union', query })
+    /** Compound select: columns are matched by position, rows come back shaped like this query. */
+    union(query: AnySelect): this {
+        this.setOps.push({ operator: 'union', query })
         return this
     }
 
-    unionAll(query: SelectQueryBuilder<any, any>): this {
-        this._setOps.push({ operator: 'unionAll', query })
+    unionAll(query: AnySelect): this {
+        this.setOps.push({ operator: 'unionAll', query })
         return this
     }
 
-    intersect(query: SelectQueryBuilder<any, any>): this {
-        this._setOps.push({ operator: 'intersect', query })
+    intersect(query: AnySelect): this {
+        this.setOps.push({ operator: 'intersect', query })
         return this
     }
 
-    except(query: SelectQueryBuilder<any, any>): this {
-        this._setOps.push({ operator: 'except', query })
+    except(query: AnySelect): this {
+        this.setOps.push({ operator: 'except', query })
         return this
     }
 
-    groupBy(...columns: AnySQLiteColumn[]): this {
-        for (const col of columns) {
-            this._builder = this._builder.groupBy(
-                sql`${sql.ref(this._table._.name)}.${sql.ref(col._.name)}`
-            )
-        }
+    /** Drizzle compatibility: the builder is already reusable for conditional chaining. */
+    $dynamic(): this {
         return this
     }
 
-    having(condition: Condition): this {
-        this._builder = this._builder.having(condition)
-        return this
+    private selectionRecord(): SelectionRecord {
+        if (this.selection) return this.selection
+        if (this.joins.length === 0) return this.base._.columns
+        return Object.fromEntries([this.base, ...this.joins.map((j) => j.table)].map((t) => [t._.name, t]))
     }
 
-    private join(type: 'leftJoin' | 'innerJoin' | 'rightJoin' | 'fullJoin' | 'crossJoin', table: AnyTable, alias: string, condition?: Expression<SqlBool>): this {
-        this._manualJoins.push({ type, table, condition, alias })
-        const aliasedCols = Object.values(table._.columns).map(
-            (col) => `${alias}.${col._.name} as "${alias}.${col._.name}"`
-        )
-        const target = `${table._.name} as ${alias}`
-        this._builder = (type === 'crossJoin'
-            ? this._builder.crossJoin(target)
-            : this._builder[type](target, (join: any) => join.on(condition))
-        ).select(aliasedCols as any)
-        return this
+    private shape(): { leaves: Leaf[]; groups: Group[] } {
+        const leaves: Leaf[] = []
+        const groups: Group[] = []
+        flatten(this.selectionRecord(), [], leaves, groups)
+        return { leaves, groups }
     }
 
-    leftJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
-        return this.join('leftJoin', table, alias, condition)
-    }
-
-    innerJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
-        return this.join('innerJoin', table, alias, condition)
-    }
-
-    /** RIGHT JOIN (SQLite ≥ 3.39). */
-    rightJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
-        return this.join('rightJoin', table, alias, condition)
-    }
-
-    /** FULL OUTER JOIN (SQLite ≥ 3.39). */
-    fullJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
-        return this.join('fullJoin', table, alias, condition)
-    }
-
-    crossJoin<T extends AnyTable>(table: T, alias: string): this {
-        return this.join('crossJoin', table, alias)
-    }
-
-    /** @deprecated Use `orm.query.<table>.findMany({ with })`, which also types the loaded relations. */
-    include(relations: IncludeRelations<TTable>): this {
-        this._includeRelations = { ...this._includeRelations, ...relations }
-        return this
-    }
-
-    /** @internal Computed columns for orm.query `extras`; receives the alias the root table is selected as. */
-    extras(build: (rootAlias: string) => Record<string, Expression<unknown>>): this {
-        this._extras = build
-        return this
-    }
-
-    private hasSelfReferenceInIncludes(
-        table: AnyTable,
-        relations: Record<string, NestedInclude>,
-        depth: number = 0
-    ): boolean {
-        if (depth > 10) return false
-        for (const [relName, include] of Object.entries(relations)) {
-            if (!include) continue
-            const rel = this.relationsOf(table)[relName]
-            if (!rel) continue
-            if (rel.foreignTable === table) return true
-            if (typeof include === 'object' && include.with) {
-                if (this.hasSelfReferenceInIncludes(rel.foreignTable, include.with, depth + 1))
-                    return true
-            }
+    /** The Kysely query; `aliases` names the projected leaves (positional `c0`, `c1`, … by default). */
+    private build(leaves: Leaf[], aliases: string[] = leaves.map((_, i) => `c${i}`)): any {
+        let query: any = this.creator.selectFrom(fromClause(this.base))
+        for (const { type, table, on } of this.joins) {
+            query = type === 'crossJoin' ? query.crossJoin(fromClause(table)) : query[type](fromClause(table), (join: any) => join.on(on))
         }
-        return false
+        query = query.select(leaves.map((leaf, i) => sql`${leaf.expr}`.as(aliases[i])))
+        if (this.distinct) query = query.distinct()
+        if (this.conditions.length > 0) query = query.where(and(...this.conditions))
+        if (this.groupings.length > 0) query = query.groupBy(this.groupings)
+        if (this.havingCondition) query = query.having(this.havingCondition)
+        for (const { by, direction } of this.ordering) query = query.orderBy(this.orderTarget(by, leaves, aliases), direction)
+        if (this.limitValue !== undefined) query = query.limit(this.limitValue)
+        if (this.offsetValue !== undefined) {
+            // SQLite requires LIMIT before OFFSET; -1 means "no limit"
+            if (this.limitValue === undefined) query = query.limit(-1)
+            query = query.offset(this.offsetValue)
+        }
+        for (const { operator, query: other } of this.setOps) query = query[operator](other.toKyselyExpression())
+        return query
     }
 
-    private applyIncludes(): void {
-        if (this._applied) return
-        this._applied = true
-        this.applyOrderBy()
-        const hasIncludes = Object.values(this._includeRelations).some((i) => i)
-        if (hasIncludes && this._setOps.length > 0) {
-            throw new QueryBuilderError('Relations (include / with) cannot be combined with union / intersect / except')
-        }
-        const baseTableName = this._table._.name
-        const needsSubquery =
-            hasIncludes &&
-            (this.hasSelfReferenceInIncludes(this._table, this._includeRelations as any) ||
-                this._hasLimit ||
-                this._hasOffset)
-
-        // Wrap in a subquery when: a self-reference is included (avoids ambiguous column
-        // names), or LIMIT/OFFSET is set alongside includes (so the limit applies to the
-        // root entity rather than truncating the joined relation rows).
-        // Re-select with simple aliases so _base.id works; then re-alias to "table.col" for processRelationResults.
-        if (needsSubquery) {
-            const selected = this._columns
-                ? this._columns.map((c) => this._table._.columns[c as string])
-                : Object.values(this._table._.columns)
-            const baseAliases = selected.map(
-                (col) => `${this._table._.name}.${col._.name}`
-            )
-            const subSelect = selected.map((c) =>
-                sql.ref(`${this._table._.name}.${c._.name}`).as(c._.name)
-            )
-            const subquery = this._builder.clearSelect().select(subSelect as any)
-            this._builder = this.creator.selectFrom(subquery.as('_base'))
-            for (let i = 0; i < selected.length; i++) {
-                const col = selected[i]
-                const outAlias = baseAliases[i]
-                this._builder = this._builder.select(
-                    sql.ref(`_base.${col._.name}`).as(outAlias)
-                )
-            }
-        }
-
-        const processRelations = (
-            parentTable: AnyTable,
-            parentAlias: string,
-            relations: Record<string, NestedInclude>,
-            depth: number = 0
-        ) => {
-            if (depth > 10) {
-                console.warn('[Tauri-ORM] Maximum relation depth (10) exceeded.')
-                return
-            }
-
-            for (const [relationName, include] of Object.entries(relations)) {
-                if (!include) continue
-
-                const relation = this.relationsOf(parentTable)[relationName]
-                if (!relation) {
-                    console.warn(
-                        `[Tauri-ORM] Relation "${relationName}" not found on table "${parentTable._.name}". Skipping.`
-                    )
-                    continue
-                }
-
-                const foreignTable = relation.foreignTable
-                const foreignAlias = `${parentAlias}_${relationName}`
-                const aliasedCols = resolveRelationColumns(foreignTable, include).map(
-                    (col) => `${foreignAlias}.${col._.name} as "${foreignAlias}.${col._.name}"`
-                )
-                const ref = (alias: string, col: AnySQLiteColumn) => sql.ref(`${alias}.${col._.name}`)
-                const equalities = (pairs: [Expression<unknown>, Expression<unknown>][]) =>
-                    sql<SqlBool>`${sql.join(pairs.map(([a, b]) => sql`${a} = ${b}`), sql` AND `)}`
-                // Predefined relation filter and per-query `where` both go into the join to the foreign table
-                const filters = [
-                    relation.where?.(foreignAlias),
-                    typeof include === 'object' ? include.where?.(foreignAlias) : undefined,
-                ].filter((c): c is Condition => c !== undefined)
-
-                if (relation.junctionTable && relation.fromJunction && relation.toJunction) {
-                    // Many-to-many via through(): parent -> junction -> foreign
-                    const junctionAlias = `${foreignAlias}_jn`
-                    const { fromJunction: fromJ, toJunction: toJ } = relation
-                    const toJunction = equalities([[ref(parentAlias, fromJ.column), ref(junctionAlias, fromJ.junctionColumn)]])
-                    const toForeign = and(equalities([[ref(junctionAlias, toJ.junctionColumn), ref(foreignAlias, toJ.column)]]), ...filters)
-                    this._builder = this._builder
-                        .leftJoin(`${relation.junctionTable._.name} as ${junctionAlias}`, (join: any) => join.on(toJunction))
-                        .leftJoin(`${foreignTable._.name} as ${foreignAlias}`, (join: any) => join.on(toForeign))
-                        .select(aliasedCols as any)
-                } else if (relation.fields && relation.references) {
-                    const { fields, references } = relation
-                    // one: parent.fields = foreign.references; many: foreign.fields = parent.references
-                    const pairs = fields.map((field, i): [Expression<unknown>, Expression<unknown>] =>
-                        relation.type === 'one'
-                            ? [ref(parentAlias, field), ref(foreignAlias, references[i])]
-                            : [ref(foreignAlias, field), ref(parentAlias, references[i])]
-                    )
-                    this._builder = this._builder
-                        .leftJoin(`${foreignTable._.name} as ${foreignAlias}`, (join: any) => join.on(and(equalities(pairs), ...filters)))
-                        .select(aliasedCols as any)
-                }
-
-                if (typeof include === 'object' && include.with) {
-                    processRelations(foreignTable, foreignAlias, include.with, depth + 1)
-                }
-            }
-        }
-
-        const rootAlias = needsSubquery ? '_base' : baseTableName
-        this._rootAlias = rootAlias
-        processRelations(this._table, rootAlias, this._includeRelations as any, 0)
-
-        if (this._extras) {
-            for (const [key, expr] of Object.entries(this._extras(rootAlias))) {
-                this._builder = this._builder.select(sql`${expr}`.as(`${baseTableName}.${key}`))
-            }
-        }
-
-        for (const { operator, query } of this._setOps) {
-            this._builder = this._builder[operator](query.toKyselyExpression())
-        }
+    private orderTarget(by: AnySQLiteColumn | Expression<unknown>, leaves: Leaf[], aliases: string[]): Expression<unknown> {
+        if (isExpression(by)) return by
+        if (this.setOps.length === 0) return columnRef(by)
+        // A compound select can only be ordered by its output columns
+        const index = leaves.findIndex((leaf) => leaf.column === by)
+        if (index === -1) throw new QueryBuilderError(`orderBy(${by._.name}) on a union / intersect / except must use a selected column`)
+        return sql.ref(aliases[index])
     }
 
-    private async run(builder: any, values?: PlaceholderValues): Promise<any[]> {
-        return (await runCompiled(this.kysely, builder.compile(), values)).rows
+    private toRows(raw: Record<string, unknown>[], leaves: Leaf[], groups: Group[]): SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[] {
+        return raw.map((row) => {
+            const values = leaves.map((leaf, i) => (leaf.column ? deserializeValue(row[`c${i}`], leaf.column) : row[`c${i}`]))
+            const out: Record<string, unknown> = {}
+            leaves.forEach((leaf, i) => setPath(out, leaf.path, values[i]))
+            // Groups are listed innermost first, so an outer group sees its own leaves, not nulled children
+            for (const group of groups) {
+                const missing = group.leaves.every((i) => {
+                    const table = leaves[i].table
+                    return values[i] === null && table !== undefined && this.nullable.has(table)
+                })
+                if (missing && group.leaves.length > 0) setPath(out, group.path, null)
+            }
+            return out as SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>
+        })
     }
 
-    async execute(): Promise<InferSelectModel<TTable>[]> {
-        this.applyIncludes()
-        return this.processRows(await this.run(this._builder))
+    async execute(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]> {
+        const { leaves, groups } = this.shape()
+        return this.toRows((await runCompiled(this.kysely, this.build(leaves).compile())).rows, leaves, groups)
     }
 
-    /** Compile once; each execute binds `sql.placeholder()` values: `prepared.execute({ id: 1 })`. */
-    prepare(): PreparedSelect<InferSelectModel<TTable>> {
-        this.applyIncludes()
-        const compiled = this._builder.compile()
-        const all = async (values?: PlaceholderValues) =>
-            this.processRows((await runCompiled(this.kysely, compiled, values)).rows)
-        return { execute: all, all, get: async (values) => (await all(values))[0] }
-    }
-
-    private processRows(rawResults: any[]): InferSelectModel<TTable>[] {
-        const hasIncludes = Object.values(this._includeRelations).some((i) => i)
-        if (hasIncludes) {
-            return this.processRelationResults(rawResults) as InferSelectModel<TTable>[]
-        }
-
-        const hasManualJoins = this._manualJoins.length > 0
-        if (hasManualJoins) {
-            return rawResults as InferSelectModel<TTable>[]
-        }
-
-        const prefix = `${this._table._.name}.`
-        const dbNameToTs = getDbNameToTsName(this._table)
-        return rawResults.map((row: any) => {
-            const out: Record<string, any> = {}
-            for (const key in row) {
-                const normKey = normalizeRowKey(key)
-                const dbColName = normKey.startsWith(prefix) ? normKey.slice(prefix.length) : normKey
-                const tsName = dbNameToTs[dbColName] ?? dbColName
-                const column = this._table._.columns[tsName]
-                out[tsName] = column ? deserializeValue(row[key], column) : row[key]
-            }
-            return out
-        }) as InferSelectModel<TTable>[]
-    }
-
-    private processRelationResults(rawResults: any[]): any[] {
-        if (!rawResults.length) return []
-
-        const mainTablePks = primaryKeyColumnKeys(this._table).map((key) => this._table._.columns[key]._.name)
-
-        if (mainTablePks.length === 0) return rawResults
-
-        const groupedResults = new Map<string, any>()
-
-        const parseRelationPath = (tableAlias: string, baseAlias: string): string[] => {
-            if (!tableAlias.startsWith(baseAlias + '_')) return []
-            return tableAlias.slice(baseAlias.length + 1).split('_')
-        }
-
-        const setNestedValue = (obj: any, path: string[], columnName: string, value: any) => {
-            let cur = obj
-            for (let i = 0; i < path.length; i++) {
-                const key = path[i]
-                if (i === path.length - 1) {
-                    if (!cur[key]) cur[key] = {}
-                    cur[key][columnName] = value
-                } else {
-                    if (!cur[key]) cur[key] = {}
-                    cur = cur[key]
-                }
-            }
-        }
-
-        const getNestedRelation = (table: AnyTable, path: string[]): any => {
-            let current = table
-            let relation: any = null
-            for (const name of path) {
-                relation = this.relationsOf(current)[name]
-                if (!relation) return null
-                current = relation.foreignTable
-            }
-            return relation
-        }
-
-        for (const row of rawResults) {
-            const getVal = (logicalKey: string) => {
-                const quoted = `"${logicalKey}"`
-                return row[quoted] ?? row[logicalKey]
-            }
-            const mainTableKey = mainTablePks
-                .map((pk) => getVal(`${this._table._.name}.${pk}`) ?? getVal(pk))
-                .join('_')
-
-            if (!groupedResults.has(mainTableKey)) {
-                groupedResults.set(mainTableKey, {})
-            }
-
-            const result = groupedResults.get(mainTableKey)!
-            const relations: any = {}
-
-            for (const [key, value] of Object.entries(row)) {
-                const normKey = normalizeRowKey(key)
-                if (!normKey.includes('.')) {
-                    const mainDbToTs = getDbNameToTsName(this._table)
-                    const tsName = mainDbToTs[normKey] ?? normKey
-                    const column = this._table._.columns[tsName]
-                    result[tsName] = column ? deserializeValue(value, column) : value
-                    continue
-                }
-
-                const dotIndex = normKey.indexOf('.')
-                const tableAlias = normKey.slice(0, dotIndex)
-                const columnName = normKey.slice(dotIndex + 1)
-
-                if (tableAlias === this._table._.name) {
-                    const mainDbToTs = getDbNameToTsName(this._table)
-                    const tsName = mainDbToTs[columnName] ?? columnName
-                    const column = this._table._.columns[tsName]
-                    result[tsName] = column ? deserializeValue(value, column) : value
-                } else {
-                    // Skip junction table alias (used for through() many-to-many)
-                    if (tableAlias.endsWith('_jn')) continue
-                    const path = parseRelationPath(tableAlias, this._rootAlias || this._table._.name)
-                    if (path.length > 0) {
-                        const relationConfig = getNestedRelation(this._table, path)
-                        const foreignTable = relationConfig?.foreignTable
-                        const foreignDbToTs = foreignTable ? getDbNameToTsName(foreignTable) : {}
-                        const tsName = foreignDbToTs[columnName] ?? columnName
-                        const col = foreignTable?._.columns?.[tsName]
-                        setNestedValue(relations, path, tsName, col ? deserializeValue(value, col) : value)
-                    } else {
-                        if (!result[tableAlias]) result[tableAlias] = {}
-                        result[tableAlias][columnName] = value
-                    }
-                }
-            }
-
-            const attachRelations = (target: any, relData: any, table: AnyTable) => {
-                for (const [relName, data] of Object.entries(relData)) {
-                    const relationConfig = this.relationsOf(table)[relName]
-                    if (!relationConfig) continue
-
-                    const directData: any = {}
-                    const nestedData: any = {}
-
-                    if (typeof data === 'object' && data !== null) {
-                        for (const [k, v] of Object.entries(data as any)) {
-                            if (typeof v === 'object' && v !== null) {
-                                nestedData[k] = v
-                            } else {
-                                directData[k] = v
-                            }
-                        }
-                    }
-
-                    const hasData = Object.values(directData).some(
-                        (v) => v !== null && v !== undefined && v !== ''
-                    )
-
-                    if (relationConfig.type === 'many') {
-                        if (!target[relName]) target[relName] = []
-                        if (hasData) {
-                            // Property keys: relation rows are keyed by TS names, not DB column names
-                            const relPks = primaryKeyColumnKeys(relationConfig.foreignTable)
-                            const key = relPks.map((pk) => directData[pk]).join('_')
-                            if (
-                                relPks.length === 0 ||
-                                !target[relName].some(
-                                    (r: any) => relPks.map((pk) => r[pk]).join('_') === key
-                                )
-                            ) {
-                                const newItem = { ...directData }
-                                if (Object.keys(nestedData).length > 0) {
-                                    attachRelations(newItem, nestedData, relationConfig.foreignTable)
-                                }
-                                target[relName].push(newItem)
-                            }
-                        }
-                    } else {
-                        if (hasData || Object.keys(nestedData).length > 0) {
-                            target[relName] = { ...directData }
-                            if (Object.keys(nestedData).length > 0) {
-                                attachRelations(
-                                    target[relName],
-                                    nestedData,
-                                    relationConfig.foreignTable
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            attachRelations(result, relations, this._table)
-        }
-
-        return Array.from(groupedResults.values())
-    }
-
-    async all(): Promise<InferSelectModel<TTable>[]> {
+    all(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]> {
         return this.execute()
     }
 
-    async get(): Promise<InferSelectModel<TTable> | undefined> {
-        this.limit(1)
-        const result = await this.execute()
-        return result[0]
+    /** First row (adds LIMIT 1), or undefined. */
+    async get(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins> | undefined> {
+        return (await this.limit(1).execute())[0]
     }
 
-    async first(): Promise<InferSelectModel<TTable> | undefined> {
+    first(): Promise<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins> | undefined> {
         return this.get()
     }
 
-    // exists / count / pluck read the root table only: relation joins would multiply rows
+    /** Compile once; each execute binds `sql.placeholder()` values: `prepared.execute({ id: 1 })`. */
+    prepare(): PreparedSelect<SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>> {
+        const { leaves, groups } = this.shape()
+        const compiled = this.build(leaves).compile()
+        const all = async (values?: PlaceholderValues) => this.toRows((await runCompiled(this.kysely, compiled, values)).rows, leaves, groups)
+        return { execute: all, all, get: async (values) => (await all(values))[0] }
+    }
+
+    /** Number of rows this query returns. */
+    async count(): Promise<number> {
+        const query = this.creator.selectFrom(this.toKyselyExpression().as('__count')).select(sql`count(*)`.as('count'))
+        const [row] = (await runCompiled(this.kysely, query.compile())).rows
+        return Number(row?.count ?? 0)
+    }
 
     async exists(): Promise<boolean> {
-        const compiledResult = await this.run(
-            this._builder.clearSelect().select(sql.raw('1').as('__exists__')).limit(1)
-        )
-        return compiledResult.length > 0
+        const query = this.creator.selectFrom(this.toKyselyExpression().as('__exists')).select(sql.lit(1).as('one')).limit(1)
+        return (await runCompiled(this.kysely, query.compile())).rows.length > 0
     }
 
-    async count(): Promise<number> {
-        const result = await this.run(this._builder.clearSelect().select(sql<number>`COUNT(*)`.as('count')))
-        const row = result[0] as Record<string, any> | undefined
-        const val = row ? (row['"count"'] ?? row.count) : undefined
-        return Number(val ?? 0)
-    }
-
-    async pluck<K extends keyof TTable['_']['columns']>(
-        column: K
-    ): Promise<InferSelectModel<TTable>[K][]> {
-        this.applyOrderBy()
-        const col = this._table._.columns[column as string]
-        const alias = col._.name
-        const results = await this.run(
-            this._builder.clearSelect().select(sql.ref(`${this._table._.name}.${alias}`).as(alias))
-        )
-        return results.map((row: any) => {
-            const val = row['"' + alias + '"'] ?? row[alias]
-            return col ? deserializeValue(val, col) : val
-        }) as InferSelectModel<TTable>[K][]
+    /** Values of one column, in this query's order. */
+    async pluck<C extends AnySQLiteColumn>(column: C): Promise<ExtractColumnType<C>[]> {
+        const leaf: Leaf = { path: ['value'], expr: columnRef(column), column }
+        const rows = (await runCompiled(this.kysely, this.build([leaf]).compile())).rows
+        return rows.map((row) => deserializeValue(row.c0, column))
     }
 
     async paginate(
         page: number = 1,
         pageSize: number = 10
     ): Promise<{
-        data: InferSelectModel<TTable>[]
+        data: SelectResult<TSelection, TBase, TTables, TNullable, THasJoins>[]
         total: number
         page: number
         pageSize: number
@@ -673,53 +367,63 @@ export class SelectQueryBuilder<
     }> {
         if (page < 1) page = 1
         if (pageSize < 1) pageSize = 10
-
         const total = await this.count()
         const totalPages = Math.ceil(total / pageSize)
-        const offset = (page - 1) * pageSize
-        const data = await this.limit(pageSize).offset(offset).all()
-
-        return {
-            data,
-            total,
-            page,
-            pageSize,
-            totalPages,
-            hasNextPage: page < totalPages,
-            hasPrevPage: page > 1,
-        }
+        const data = await this.limit(pageSize).offset((page - 1) * pageSize).execute()
+        return { data, total, page, pageSize, totalPages, hasNextPage: page < totalPages, hasPrevPage: page > 1 }
     }
 
     toSQL(): { sql: string; params: any[] } {
-        this.applyIncludes()
-        const compiled = this._builder.compile()
+        const compiled = this.build(this.shape().leaves).compile()
         return { sql: compiled.sql, params: displayParameters(compiled.parameters) }
     }
 
-    toKyselyExpression(): Expression<any> {
-        this.applyIncludes()
-        return this._builder
+    /** The query as a Kysely expression, for subqueries (`inArray(users.id, subquery)`) and set operations. */
+    toKyselyExpression(): any {
+        return this.build(this.shape().leaves)
     }
 
-    /** @internal Selected column keys, in projection order (INSERT … SELECT). */
+    private flatLeaves(purpose: string): { key: string; leaf: Leaf }[] {
+        const record = this.selectionRecord()
+        const { leaves, groups } = this.shape()
+        if (groups.length > 0) throw new QueryBuilderError(`${purpose} needs a flat selection (no tables or nested objects)`)
+        return Object.keys(record).map((key, i) => ({ key, leaf: leaves[i] }))
+    }
+
+    /** @internal Top-level selection keys in projection order (INSERT … SELECT). */
     selectedKeys(): string[] {
-        return this._columns ? this._columns.map(String) : Object.keys(this._table._.columns)
+        return this.flatLeaves('INSERT … SELECT').map((f) => f.key)
     }
 
-    /** @internal Selected columns keyed by property name (a view's columns). */
+    /** @internal Selected columns by key (a view's columns). */
     selectedColumns(): Record<string, AnySQLiteColumn> {
-        return Object.fromEntries(this.selectedKeys().map((key) => [key, this._table._.columns[key]]))
+        return Object.fromEntries(
+            this.flatLeaves('A view').map(({ key, leaf }) => {
+                if (!isColumn(this.selectionRecord()[key])) throw new QueryBuilderError(`View field "${key}" must be a column`)
+                return [key, leaf.column!]
+            })
+        )
     }
 
-    /** @internal This query with plain column names (`AS "name"`), for CREATE VIEW and CTEs. */
+    /** @internal Columns named by their DB names, expressions by their keys: for CREATE VIEW and CTEs. */
     plainSelect(): Expression<unknown> {
-        if (Object.values(this._includeRelations).some(Boolean) || this._manualJoins.length > 0 || this._extras) {
-            throw new QueryBuilderError('A view or CTE query cannot use relations, joins or extras')
-        }
-        this.applyIncludes()
-        const columns = this.selectedKeys().map((key) => this._table._.columns[key])
-        return this._builder
-            .clearSelect()
-            .select(columns.map((c) => sql.ref(`${this._table._.name}.${c._.name}`).as(c._.name)))
+        const fields = this.flatLeaves('A view or CTE')
+        const aliases = fields.map(({ key, leaf }) => (leaf.column && isColumn(this.selectionRecord()[key]) ? leaf.column._.name : key))
+        const duplicate = aliases.find((a, i) => aliases.indexOf(a) !== i)
+        if (duplicate) throw new QueryBuilderError(`A view or CTE selects two columns named "${duplicate}"; select one of them under a different key via sql`)
+        return this.build(fields.map((f) => f.leaf), aliases)
     }
 }
+
+const setOperation =
+    (operator: SetOperator) =>
+    <Q extends AnySelect>(first: Q, ...rest: AnySelect[]): Q => {
+        for (const query of rest) first[operator](query)
+        return first
+    }
+
+/** Standalone set operations: `union(a, b, c)` is `a.union(b).union(c)`. */
+export const union = setOperation('union')
+export const unionAll = setOperation('unionAll')
+export const intersect = setOperation('intersect')
+export const except = setOperation('except')

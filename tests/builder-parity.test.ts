@@ -26,7 +26,7 @@ const notes = sqliteTable('notes', {
 const slots = sqliteTable('slots', { id: integer().primaryKey(), name: text().notNull(), active: integer().notNull(), hits: integer().notNull() }, (t) => [
     uniqueIndex('slots_active_name').on(t.name).where(sql`${t.active} = ${1}`),
 ])
-const highScorers = sqliteView('high_scorers').as((qb) => qb.select(people, ['id', 'name', 'score']).where(gt(people.score, 50)))
+const highScorers = sqliteView('high_scorers').as((qb) => qb.select({ id: people.id, name: people.name, score: people.score }).from(people).where(gt(people.score, 50)))
 const customerNames = sqliteView('customer_names', { name: text() }).as(sql`SELECT name FROM customers`)
 
 const schema = { people, customers, notes, slots, highScorers, customerNames }
@@ -47,7 +47,7 @@ async function reset() {
     ]).execute()
     await orm.insert(customers).values([{ name: 'Bob', score: 5 }, { name: 'Dee', score: 99 }]).execute()
 }
-const idOf = async (name: string) => (await orm.select(people).where(eq(people.name, name)).first())!.id
+const idOf = async (name: string) => (await orm.select().from(people).where(eq(people.name, name)).first())!.id
 
 beforeAll(async () => {
     removeDb(DB_PATH)
@@ -63,7 +63,7 @@ afterAll(() => {
 describe('prepare() and placeholders', () => {
     test('select: compiled once, executed with different values', async () => {
         await reset()
-        const byScore = orm.select(people).where(gt(people.score, sql.placeholder('min'))).orderBy(people.score, 'desc').limit(sql.placeholder('n')).prepare()
+        const byScore = orm.select().from(people).where(gt(people.score, sql.placeholder('min'))).orderBy(people.score, 'desc').limit(sql.placeholder('n')).prepare()
         expect((await byScore.execute({ min: 50, n: 1 })).map((p) => p.name)).toEqual(['Ann'])
         expect((await byScore.all({ min: 0, n: 5 })).map((p) => p.name)).toEqual(['Ann', 'Cid', 'Bob'])
         expect((await byScore.get({ min: 80, n: 5 }))?.name).toBe('Ann')
@@ -83,14 +83,14 @@ describe('prepare() and placeholders', () => {
         await reset()
         const setScore = orm.update(people).set({ score: sql.placeholder('score') }).where(eq(people.name, sql.placeholder('name'))).prepare()
         await setScore.execute({ score: 1, name: 'Ann' })
-        expect((await orm.select(people).where(eq(people.name, 'Ann')).first())!.score).toBe(1)
+        expect((await orm.select().from(people).where(eq(people.name, 'Ann')).first())!.score).toBe(1)
         const remove = orm.delete(people).where(eq(people.name, sql.placeholder('name'))).prepare()
         expect((await remove.execute({ name: 'Bob' }))[0].rowsAffected).toBe(1)
     })
 
     test('$dynamic() keeps chaining on the same builder; where() calls are ANDed', async () => {
         await reset()
-        const q = orm.select(people).$dynamic()
+        const q = orm.select().from(people).$dynamic()
         q.where(gt(people.score, 30))
         q.where(sql`${sql.ref('people.name')} != 'Ann'`)
         expect((await q.orderBy(people.name).all()).map((p) => p.name)).toEqual(['Bob', 'Cid'])
@@ -101,13 +101,13 @@ describe('set operations', () => {
     test('union / unionAll / intersect / except, with orderBy and limit on the compound', async () => {
         await reset()
         const names = (rows: { name: string }[]) => rows.map((r) => r.name)
-        const p = () => orm.select(people, ['name'])
-        const c = () => orm.select(customers, ['name'])
+        const p = () => orm.select({ name: people.name }).from(people)
+        const c = () => orm.select({ name: customers.name }).from(customers)
         expect(names(await p().union(c()).orderBy(people.name).all())).toEqual(['Ann', 'Bob', 'Cid', 'Dee'])
         expect(names(await p().unionAll(c()).orderBy(people.name, 'desc').limit(2).all())).toEqual(['Dee', 'Cid'])
         expect(names(await p().intersect(c()).all())).toEqual(['Bob'])
         expect(names(await p().except(c()).orderBy(people.name).all())).toEqual(['Ann', 'Cid'])
-        expect(names(await union(p(), c(), orm.select(people, ['name'])).orderBy(people.name).all())).toEqual(['Ann', 'Bob', 'Cid', 'Dee'])
+        expect(names(await union(p(), c(), orm.select({ name: people.name }).from(people)).orderBy(people.name).all())).toEqual(['Ann', 'Bob', 'Cid', 'Dee'])
     })
 })
 
@@ -117,23 +117,23 @@ describe('update / delete / insert parity', () => {
         const top = orm.update(people).set({ vip: true }).where(gt(people.score, 0)).orderBy(desc(people.score)).limit(2)
         expect(top.toSQL().sql).toContain('"rowid" in (select')
         await top.execute()
-        expect((await orm.select(people).where(eq(people.vip, true)).orderBy(people.name).all()).map((p) => p.name)).toEqual(['Ann', 'Cid'])
+        expect((await orm.select().from(people).where(eq(people.vip, true)).orderBy(people.name).all()).map((p) => p.name)).toEqual(['Ann', 'Cid'])
 
         await orm.delete(people).where(gt(people.score, 0)).orderBy(people.score).limit(1).execute()
-        expect((await orm.select(people).orderBy(people.name).all()).map((p) => p.name)).toEqual(['Ann', 'Cid'])
+        expect((await orm.select().from(people).orderBy(people.name).all()).map((p) => p.name)).toEqual(['Ann', 'Cid'])
     })
 
     test('UPDATE … FROM and column operands', async () => {
         await reset()
         await orm.update(people).set({ score: customers.score }).from(customers).where(eq(people.name, customers.name)).execute()
-        expect((await orm.select(people).where(eq(people.name, 'Bob')).first())!.score).toBe(5)
+        expect((await orm.select().from(people).where(eq(people.name, 'Bob')).first())!.score).toBe(5)
     })
 
     test('INSERT … SELECT', async () => {
         await reset()
-        await orm.insert(customers).select(orm.select(people, ['name', 'score']).where(gt(people.score, 60))).execute()
-        expect((await orm.select(customers).orderBy(customers.name).all()).map((c) => c.name)).toEqual(['Ann', 'Bob', 'Cid', 'Dee'])
-        expect(() => orm.insert(customers).select(orm.select(people, ['vip'])).toSQL()).toThrow(/no column/)
+        await orm.insert(customers).select(orm.select({ name: people.name, score: people.score }).from(people).where(gt(people.score, 60))).execute()
+        expect((await orm.select().from(customers).orderBy(customers.name).all()).map((c) => c.name)).toEqual(['Ann', 'Bob', 'Cid', 'Dee'])
+        expect(() => orm.insert(customers).select(orm.select({ vip: people.vip }).from(people)).toSQL()).toThrow(/no column/)
     })
 
     test('onConflictDoUpdate with targetWhere (partial unique index) and setWhere', async () => {
@@ -146,10 +146,10 @@ describe('update / delete / insert parity', () => {
                 setWhere: sql`excluded.hits > ${sql.ref('slots.hits')}`,
             }).execute()
         await upsert(2, 3) // lower: not applied
-        expect((await orm.select(slots).first())!.hits).toBe(5)
+        expect((await orm.select().from(slots).first())!.hits).toBe(5)
         await upsert(3, 9)
-        expect((await orm.select(slots).first())!.hits).toBe(9)
-        expect(await orm.select(slots).count()).toBe(1)
+        expect((await orm.select().from(slots).first())!.hits).toBe(9)
+        expect(await orm.select().from(slots).count()).toBe(1)
     })
 })
 
@@ -157,37 +157,38 @@ describe('joins and CTEs', () => {
     test('right, full and cross joins', async () => {
         await reset()
         await orm.insert(notes).values({ personId: await idOf('Ann'), body: 'hi' }).execute()
-        expect(await orm.select(notes).rightJoin(people, eq(notes.personId, people.id), 'people').all()).toHaveLength(3)
-        expect(await orm.select(notes).fullJoin(people, eq(notes.personId, people.id), 'people').all()).toHaveLength(3)
-        expect(await orm.select(people).crossJoin(customers, 'customers').all()).toHaveLength(6)
+        expect(await orm.select().from(notes).rightJoin(people, eq(notes.personId, people.id)).all()).toHaveLength(3)
+        expect(await orm.select().from(notes).fullJoin(people, eq(notes.personId, people.id)).all()).toHaveLength(3)
+        expect(await orm.select().from(people).crossJoin(customers).all()).toHaveLength(6)
     })
 
     test('$with() attaches the CTE to select and delete', async () => {
         await reset()
-        const rich = orm.select(people, ['id']).where(gt(people.score, 60))
-        const rows = await orm.$with('rich').as(rich).select(people).where(sql`${sql.ref('people.id')} IN (SELECT id FROM rich)`).orderBy(people.name).all()
+        const rich = orm.select({ id: people.id }).from(people).where(gt(people.score, 60))
+        const rows = await orm.$with('rich').as(rich).select().from(people).where(sql`${sql.ref('people.id')} IN (SELECT id FROM rich)`).orderBy(people.name).all()
         expect(rows.map((p) => p.name)).toEqual(['Ann', 'Cid'])
-        await orm.$with('rich').as(orm.select(people, ['id']).where(gt(people.score, 60))).delete(people).where(sql`${sql.ref('people.id')} IN (SELECT id FROM rich)`).execute()
-        expect((await orm.select(people).all()).map((p) => p.name)).toEqual(['Bob'])
+        await orm.$with('rich').as(orm.select({ id: people.id }).from(people).where(gt(people.score, 60))).delete(people).where(sql`${sql.ref('people.id')} IN (SELECT id FROM rich)`).execute()
+        expect((await orm.select().from(people).all()).map((p) => p.name)).toEqual(['Bob'])
     })
 
-    test('count() and paginate() count root rows when relations are included', async () => {
+    test('count() and paginate() count root rows; relations load via orm.query', async () => {
         await reset()
         const annId = await idOf('Ann')
         await orm.insert(notes).values([{ personId: annId, body: 'a' }, { personId: annId, body: 'b' }]).execute()
-        expect(await orm.select(people).include({ notes: true }).count()).toBe(3)
-        const page = await orm.select(people).include({ notes: true }).orderBy(people.name).paginate(1, 1)
+        expect(await orm.select().from(people).count()).toBe(3)
+        const page = await orm.select().from(people).orderBy(people.name).paginate(1, 1)
         expect(page.total).toBe(3)
-        // .include() results aren't typed; check the loaded relation through the matcher
-        expect(page.data[0]).toHaveProperty(['notes', 'length'], 2)
+        expect(page.data[0].name).toBe('Ann')
+        const ann = await orm.query.people.findFirst({ where: { id: annId }, with: { notes: true } })
+        expect(ann!.notes).toHaveLength(2)
     })
 })
 
 describe('views', () => {
     test('are created by migrate() and queryable like tables', async () => {
         await reset()
-        expect((await orm.select(highScorers).orderBy(highScorers.name).all()).map((p) => p.name)).toEqual(['Ann', 'Cid'])
-        expect((await orm.select(customerNames).all()).map((c) => c.name).sort()).toEqual(['Bob', 'Dee'])
+        expect((await orm.select().from(highScorers).orderBy(highScorers.name).all()).map((p) => p.name)).toEqual(['Ann', 'Cid'])
+        expect((await orm.select().from(customerNames).all()).map((c) => c.name).sort()).toEqual(['Bob', 'Dee'])
         const [row] = await db.select<{ sql: string }[]>(`SELECT sql FROM sqlite_master WHERE name = 'high_scorers'`)
         expect(row.sql).toContain('> 50')
         expect((await orm.checkMigration()).changes.viewsToCreate).toEqual([])
@@ -195,7 +196,7 @@ describe('views', () => {
 
     test('a changed definition is replaced; a view over a rebuilt table survives', async () => {
         await reset()
-        const highScorers2 = sqliteView('high_scorers').as((qb) => qb.select(people, ['id', 'name']).where(gt(people.score, 80)))
+        const highScorers2 = sqliteView('high_scorers').as((qb) => qb.select({ id: people.id, name: people.name }).from(people).where(gt(people.score, 80)))
         // UNIQUE can't be ALTER-added: rebuilds `people`, which the views depend on
         const people2 = sqliteTable('people', { ...people._.columns, nickname: text().unique() })
         const orm2 = new TauriORM(db, { schema: { ...schema, people: people2, highScorers: highScorers2 } })
@@ -203,8 +204,8 @@ describe('views', () => {
         expect(changes.viewsToCreate).toEqual(['high_scorers'])
         expect(changes.tablesToRecreate).toEqual(['people'])
         await orm2.migrate()
-        expect((await orm2.select(highScorers2).all()).map((p) => p.name)).toEqual(['Ann'])
-        expect(await orm2.select(people2).count()).toBe(3)
+        expect((await orm2.select().from(highScorers2).all()).map((p) => p.name)).toEqual(['Ann'])
+        expect(await orm2.select().from(people2).count()).toBe(3)
     })
 
     test('existing() views are not managed', async () => {
@@ -212,6 +213,6 @@ describe('views', () => {
         const legacy = sqliteView('legacy_view', { one: integer() }).existing()
         const orm3 = new TauriORM(db, { schema: { ...schema, legacy } })
         expect((await orm3.checkMigration()).changes.viewsToDrop).not.toContain('legacy_view')
-        expect((await orm3.select(legacy).all())[0].one).toBe(1)
+        expect((await orm3.select().from(legacy).all())[0].one).toBe(1)
     })
 })

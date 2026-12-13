@@ -79,24 +79,17 @@ describe('Production schema — user & session', () => {
         expect(s!.userId).toBe('usr_001')
     })
 
-    test('session.include({ user }) loads user', async () => {
-        const rows = await orm.select(session)
-            .where(eq(session._.columns.id, 'sess_001', session._.name))
-            .include({ user: true })
-            .all()
+    test('session with user loads user', async () => {
+        const rows = await orm.query.session.findMany({ where: { id: 'sess_001' }, with: { user: true } })
         expect(rows).toHaveLength(1)
-        expect((rows[0] as any).user).toBeDefined()
-        expect((rows[0] as any).user.name).toBe('Alice')
+        expect(rows[0].user!.name).toBe('Alice')
     })
 
-    test('user.include({ sessions }) loads sessions', async () => {
-        const rows = await orm.select(user)
-            .where(eq(user._.columns.id, 'usr_001', user._.name))
-            .include({ sessions: true })
-            .all()
+    test('user with sessions loads sessions', async () => {
+        const rows = await orm.query.user.findMany({ where: { id: 'usr_001' }, with: { sessions: true } })
         expect(rows).toHaveLength(1)
-        expect((rows[0] as any).sessions).toHaveLength(1)
-        expect((rows[0] as any).sessions[0].token).toBe('tok_abc123')
+        expect(rows[0].sessions).toHaveLength(1)
+        expect(rows[0].sessions[0].token).toBe('tok_abc123')
     })
 })
 
@@ -118,14 +111,14 @@ describe('Production schema — article & userToArticle', () => {
     })
 
     test('insert userToArticle junction', async () => {
-        const [alice] = await orm.select(user).where(eq(user._.columns.email, 'alice@example.com')).all()
-        const [art] = await orm.select(article).where(eq(article._.columns.slug, 'test-article')).all()
+        const [alice] = await orm.select().from(user).where(eq(user.email, 'alice@example.com')).all()
+        const [art] = await orm.select().from(article).where(eq(article.slug, 'test-article')).all()
         await orm.insert(userToArticle).values({
             userId: alice.id,
             articleId: art.id,
             isCreator: true,
         }).execute()
-        const rows = await orm.select(userToArticle).all()
+        const rows = await orm.select().from(userToArticle).all()
         expect(rows.length).toBeGreaterThan(0)
     })
 })
@@ -157,7 +150,7 @@ describe('Production schema — volume, issue, paper', () => {
     })
 
     test('insert paper with issue reference', async () => {
-        const [issueRow] = await orm.select(issue).where(eq(issue._.columns.title, 'Issue 1')).all()
+        const [issueRow] = await orm.select().from(issue).where(eq(issue.title, 'Issue 1')).all()
         const p = await orm.insert(paper)
             .values({
                 title: 'My Paper',
@@ -172,77 +165,47 @@ describe('Production schema — volume, issue, paper', () => {
         expect(p!.issueId).toBe(issueRow.id)
     })
 
-    test('paper.include({ issue }) loads issue', async () => {
-        const rows = await orm.select(paper)
-            .include({ issue: true })
-            .all()
-        expect(rows.length).toBeGreaterThan(0)
-        const p = rows.find((r: any) => r.title === 'My Paper') as any
+    test('paper with issue loads issue', async () => {
+        const p = await orm.query.paper.findFirst({ where: { title: 'My Paper' }, with: { issue: true } })
         expect(p).toBeDefined()
-        expect(p.issue).toBeDefined()
-        expect(p.issue.title).toBe('Issue 1')
+        expect(p!.issue!.title).toBe('Issue 1')
     })
 
-    test('issue.include({ volume }) loads volume', async () => {
-        const rows = await orm.select(issue)
-            .include({ volume: true })
-            .all()
+    test('issue with volume loads volume', async () => {
+        const rows = await orm.query.issue.findMany({ with: { volume: true } })
         expect(rows.length).toBeGreaterThan(0)
-        const i = rows[0] as any
-        expect(i.volume).toBeDefined()
-        expect(i.volume.volumeNumber).toBe(1)
+        expect(rows[0].volume!.volumeNumber).toBe(1)
     })
 })
 
-// ─── Column selection in includes (extreme examples) ──────────────────────────
+// ─── Column selection in relations ───────────────────────────────────────────
 
-describe('Column selection in includes', () => {
-    test('include with columns (array) selects only specified columns', async () => {
-        const rows = await orm.select(paper)
-            .include({ issue: { columns: ['id', 'title', 'issueNumber'] } })
-            .all()
-        const p = rows.find((r: any) => r.title === 'My Paper') as any
-        expect(p).toBeDefined()
-        expect(p.issue).toBeDefined()
-        expect(p.issue.id).toBeDefined()
-        expect(p.issue.title).toBe('Issue 1')
-        expect(p.issue.issueNumber).toBe(1)
-        expect(p.issue.description).toBeUndefined()
-        expect(p.issue.status).toBeUndefined()
-    })
-
-    test('include with columns (object) selects only specified columns', async () => {
-        const rows = await orm.select(paper)
-            .include({ issue: { columns: { id: true, title: true, issueNumber: true } } })
-            .all()
-        const p = rows.find((r: any) => r.title === 'My Paper') as any
+describe('Column selection in relations', () => {
+    test('with columns selects only specified columns', async () => {
+        const p = await orm.query.paper.findFirst({
+            where: { title: 'My Paper' },
+            with: { issue: { columns: { id: true, title: true, issueNumber: true } } },
+        }) as any
         expect(p).toBeDefined()
         expect(p.issue.id).toBeDefined()
         expect(p.issue.title).toBe('Issue 1')
         expect(p.issue.issueNumber).toBe(1)
         expect(p.issue.volumeId).toBeUndefined()
+        expect(p.issue.status).toBeUndefined()
     })
 
-    test('nested with columns: paper.include({ issue: { columns, with: { volume: { columns } } } })', async () => {
-        const rows = await orm.select(paper)
-            .include({
+    test('nested with columns: paper → issue → volume', async () => {
+        const p = await orm.query.paper.findFirst({
+            where: { title: 'My Paper' },
+            with: {
                 issue: {
                     columns: { id: true, title: true, issueNumber: true },
-                    with: {
-                        volume: {
-                            columns: { id: true, volumeNumber: true, academicYearStart: true, academicYearEnd: true },
-                        },
-                    },
+                    with: { volume: { columns: { id: true, volumeNumber: true, academicYearStart: true, academicYearEnd: true } } },
                 },
-            })
-            .all()
-        const p = rows.find((r: any) => r.title === 'My Paper') as any
-        expect(p).toBeDefined()
-        expect(p.issue).toBeDefined()
-        expect(p.issue.id).toBeDefined()
+            },
+        }) as any
         expect(p.issue.title).toBe('Issue 1')
         expect(p.issue.issueNumber).toBe(1)
-        expect(p.issue.volume).toBeDefined()
         expect(p.issue.volume.id).toBeDefined()
         expect(p.issue.volume.volumeNumber).toBe(1)
         expect(p.issue.volume.academicYearStart).toBe(2024)
@@ -251,16 +214,12 @@ describe('Column selection in includes', () => {
         expect(p.issue.volume.createdAt).toBeUndefined()
     })
 
-    test('many relation with columns: user.include({ sessions: { columns: [\'id\', \'token\'] } })', async () => {
-        const rows = await orm.select(user)
-            .where(eq(user._.columns.id, 'usr_001', user._.name))
-            .include({ sessions: { columns: ['id', 'token'] } })
-            .all()
+    test('many relation with columns', async () => {
+        const rows = await orm.query.user.findMany({ where: { id: 'usr_001' }, with: { sessions: { columns: { id: true, token: true } } } }) as any[]
         expect(rows).toHaveLength(1)
-        const u = rows[0] as any
-        expect(u.sessions).toHaveLength(1)
-        expect(u.sessions[0].id).toBe('sess_001')
-        expect(u.sessions[0].token).toBe('tok_abc123')
-        expect(u.sessions[0].expiresAt).toBeUndefined()
+        expect(rows[0].sessions).toHaveLength(1)
+        expect(rows[0].sessions[0].id).toBe('sess_001')
+        expect(rows[0].sessions[0].token).toBe('tok_abc123')
+        expect(rows[0].sessions[0].expiresAt).toBeUndefined()
     })
 })

@@ -79,9 +79,9 @@ describe('orm.query: findMany / findFirst', () => {
         expect((await orm.query.users.findMany({ where: { name: { contains: 'ar' } } })).map((r) => r.name)).toEqual(['Carol'])
     })
 
-    test('findMany({ where }) inArray / notInArray', async () => {
-        expect(await orm.query.users.findMany({ where: { name: { inArray: ['Alice', 'Bob'] } } })).toHaveLength(2)
-        expect((await orm.query.users.findMany({ where: { name: { notInArray: ['Alice'] } } })).map((r) => r.name).sort()).toEqual(['Bob', 'Carol'])
+    test('findMany({ where }) in / notIn', async () => {
+        expect(await orm.query.users.findMany({ where: { name: { in: ['Alice', 'Bob'] } } })).toHaveLength(2)
+        expect((await orm.query.users.findMany({ where: { name: { notIn: ['Alice'] } } })).map((r) => r.name).sort()).toEqual(['Bob', 'Carol'])
     })
 
     test('findMany({ where }) RAW', async () => {
