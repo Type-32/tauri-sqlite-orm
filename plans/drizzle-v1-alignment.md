@@ -189,6 +189,17 @@ Notes from implementation:
 
 ## Phase 4 — Core builder parity (minor, `0.9.0`, all additive)
 
+Status: **done**. Tests: `tests/builder-parity.test.ts`.
+
+Notes from implementation:
+- **`UPDATE/DELETE … LIMIT` is not native.** Bun's SQLite accepts it, but the SQLite bundled with plugin-sql (libsqlite3-sys 0.40, SQLite 3.54.1) is built without `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, so native `LIMIT` would pass the tests and fail in Tauri. Both builders emit `WHERE rowid IN (SELECT rowid … ORDER BY … LIMIT n)`; a test asserts the generated SQL. Without a limit, `orderBy` is dropped (it can't change which rows are affected).
+- **Prepared queries:** `sql.placeholder(name)` (our `sql` = Kysely's tag plus `placeholder`). A placeholder compared with or assigned to a column becomes a `DeferredParam` that serializes its value like that column at `execute()`. `$defaultFn` / `$onUpdateFn` became deferred too, so prepared inserts/updates get fresh values on every run. Every builder now builds one Kysely query (`buildQuery()`) shared by `execute`, `toSQL` and `prepare`, which removed insert's duplicated conflict logic.
+- **Fixed: CTEs never worked.** `WithQueryBuilder.applyWith` was never called, so `$with()` queries ran without the `WITH` clause. Builders now take a query creator (with CTEs attached) separate from the executor. CTE columns get plain names: with the `"table.col"` projection aliases, `SELECT id FROM cte` silently bound to the outer query's column.
+- **Fixed: `count()` / `paginate()` with includes.** `count()` applied the relation joins and counted joined rows; `paginate()` decided the `_base` wrapping before its `limit`. `count`/`exists`/`pluck` now read the root table only.
+- Operators accept a column as the value (`eq(posts.userId, users.id)`); `set()` / `values()` accept columns and `sql` (typed via `InsertData` / `UpdateData`, so `InferInsertModel` stays the plain row type).
+- Views: `sqliteView` returns a `Table` with `_.view`; `migrate()` drops managed views before table changes and recreates them after (a view over a rebuilt table fails the rebuild's rename otherwise; tested). DDL value inlining now walks the whole node tree (`OperationNodeTransformer`), so view queries can have `WHERE` values.
+- Not done: selecting *from* a CTE as a table; `count()` on a compound select; views/CTEs over joins or relations. The projection aliases keep their literal quote characters (`"users.name"` is the column name), which a compound `ORDER BY` has to match; cleaning that up belongs with Phase 5's selection objects.
+
 - `.prepare()` with `sql.placeholder('name')` → `execute({ name })`; compiles once.
 - `$dynamic()` (mostly typing; builders are already mutable).
 - Set operations: `union`, `unionAll`, `intersect`, `except` (standalone and chained). No `intersectAll`/`exceptAll` (unsupported by SQLite).

@@ -1,4 +1,15 @@
-import { Expression, isExpression, Kysely, OperationNode, RawBuilder, RawNode, sql, SqlBool, ValueNode } from 'kysely'
+import {
+    createQueryId,
+    Expression,
+    isExpression,
+    Kysely,
+    OperationNodeTransformer,
+    RawBuilder,
+    SelectQueryNode,
+    sql,
+    SqlBool,
+    ValueNode,
+} from 'kysely'
 import { DatabaseLike, PinnedConnection, TauriDialect } from './dialect'
 import { MigrationError, TauriORMError, TransactionNotSupportedError, TransactionRollbackError } from './errors'
 import type { Index, TableExtra } from './constraints'
@@ -68,6 +79,17 @@ interface TableDiff {
     indexesToCreate: Index[]
     indexesToDrop: string[]
     unknownIndexes: string[]
+}
+
+/** Inlines bound values for DDL (which can't bind parameters): columns become quoted names, other values escaped literals. */
+class InlineValues extends OperationNodeTransformer {
+    protected override transformValue(node: ValueNode): ValueNode {
+        if (node.value instanceof SQLiteColumn) {
+            // The compiler dispatches on node kind, so a reference node may stand where a value was
+            return sql.ref(node.value._.name).toOperationNode() as unknown as ValueNode
+        }
+        return ValueNode.createImmediate(node.value)
+    }
 }
 
 /** A `sql` template value (vs. a literal default such as a JSON object). */
@@ -240,6 +262,8 @@ export class Table<TColumns extends Record<string, AnySQLiteColumn>, TTableName 
         relations: Record<string, RelationConfig>
         /** Indexes and table-level constraints from sqliteTable()'s third argument. */
         extra: TableExtra[]
+        /** Set by sqliteView(): the view's SELECT (managed by migrate()), or `existing` for an unmanaged view. */
+        view?: { definition?: () => Expression<unknown>; existing?: boolean }
     }
     /** Type-only: `typeof users.$inferSelect`. */
     declare readonly $inferSelect: InferSelectModel<Table<TColumns, TTableName>>
@@ -259,7 +283,8 @@ export type TableExtraConfig<TColumns extends Record<string, AnySQLiteColumn>, T
     table: SQLiteTable<TColumns, TTableName>
 ) => TableExtra[]
 
-function createTable<TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
+/** @internal Shared by sqliteTable(), snakeCase/camelCase.table() and sqliteView(). */
+export function createTable<TTableName extends string, TColumns extends Record<string, AnySQLiteColumn>>(
     tableName: TTableName,
     columns: TColumns,
     nameFromKey: (key: string) => string,
@@ -387,21 +412,29 @@ export class TauriORM<
      * escaped literals and interpolated columns as unqualified quoted names: sql`${t.age} >= ${18}` → "age" >= 18.
      */
     private ddlExpression(expr: Expression<unknown>): string {
-        const inline = (node: OperationNode): OperationNode => {
-            if (ValueNode.is(node)) {
-                return node.value instanceof SQLiteColumn
-                    ? sql.ref(node.value._.name).toOperationNode()
-                    : ValueNode.createImmediate(node.value)
-            }
-            if (RawNode.is(node)) return RawNode.create(node.sqlFragments, node.parameters.map(inline))
-            return node
-        }
-        const node = inline(expr.toOperationNode())
+        const node = new InlineValues().transformNode(expr.toOperationNode())
         try {
-            return sql`${{ toOperationNode: () => node }}`.compile(this.kysely).sql
+            // A SELECT (view definition) compiles as a root query; anything else would get wrapped in parentheses
+            return SelectQueryNode.is(node)
+                ? this.kysely.getExecutor().compileQuery(node, createQueryId()).sql
+                : sql`${{ toOperationNode: () => node }}`.compile(this.kysely).sql
         } catch (e) {
             throw new MigrationError(`Cannot inline a value into schema SQL: ${(e as Error).message}`)
         }
+    }
+
+    /** Views migrate() creates and replaces (not `.existing()` ones). */
+    private managedViews(): AnyTable[] {
+        return [...this.tables.values()].filter((t) => t._.view?.definition)
+    }
+
+    private viewSql(view: AnyTable): string {
+        return `CREATE VIEW ${q(view._.name)} AS ${this.ddlExpression(view._.view!.definition!())}`
+    }
+
+    private async existingViews(): Promise<Map<string, string>> {
+        const rows = await this.db.select<{ name: string; sql: string }[]>(`SELECT name, sql FROM sqlite_master WHERE type = 'view'`)
+        return new Map(rows.map((r) => [r.name, r.sql]))
     }
 
     private generatedExpression(col: AnySQLiteColumn): string | undefined {
@@ -590,9 +623,17 @@ export class TauriORM<
             indexesToCreate: Array<{ table: string; index: string }>
             /** Changed indexes, plus indexes not in the schema (those are only dropped with performDestructiveActions). */
             indexesToDrop: Array<{ table: string; index: string }>
+            /** Missing or changed views (changed ones are also in viewsToDrop). */
+            viewsToCreate: string[]
+            /** Changed views, plus views not in the schema (those are only dropped with performDestructiveActions). */
+            viewsToDrop: string[]
         }
     }> {
         const dbTableNames = await this.existingTableNames()
+        const dbViews = await this.existingViews()
+        const changedViews = this.managedViews()
+            .filter((v) => dbViews.get(v._.name) !== this.viewSql(v))
+            .map((v) => v._.name)
         const changes = {
             tablesToCreate: [] as string[],
             tablesToRecreate: [] as string[],
@@ -600,9 +641,15 @@ export class TauriORM<
             columnsToAdd: [] as Array<{ table: string; column: string }>,
             indexesToCreate: [] as Array<{ table: string; index: string }>,
             indexesToDrop: [] as Array<{ table: string; index: string }>,
+            viewsToCreate: changedViews,
+            viewsToDrop: [
+                ...changedViews.filter((name) => dbViews.has(name)),
+                ...[...dbViews.keys()].filter((name) => !this.tables.has(name)),
+            ],
         }
 
         for (const table of this.tables.values()) {
+            if (table._.view) continue
             const tableName = table._.name
             if (!dbTableNames.has(tableName)) {
                 changes.tablesToCreate.push(tableName)
@@ -637,13 +684,22 @@ export class TauriORM<
             console.log('  Columns to add:', check.changes.columnsToAdd)
             console.log('  Indexes to create:', check.changes.indexesToCreate)
             console.log('  Indexes to drop:', check.changes.indexesToDrop)
+            console.log('  Views to create:', check.changes.viewsToCreate)
+            console.log('  Views to drop:', check.changes.viewsToDrop)
             console.log('  Safe migration:', check.safe)
             return
         }
         const destructive = options?.performDestructiveActions ?? false
         const dbTableNames = await this.existingTableNames()
+        const dbViews = await this.existingViews()
+        // Views hold no data, and a view over a table being rebuilt fails the rebuild's rename step:
+        // drop ours up front and recreate them once the tables are done
+        for (const view of this.managedViews()) {
+            if (dbViews.has(view._.name)) await this.db.execute(`DROP VIEW ${q(view._.name)}`)
+        }
 
         for (const table of this.tables.values()) {
+            if (table._.view) continue
             const tableName = table._.name
             if (!dbTableNames.has(tableName)) {
                 await this.db.execute(this.createTableSql(table))
@@ -664,7 +720,12 @@ export class TauriORM<
             for (const idx of diff.indexesToCreate) await this.db.execute(this.indexSql(table, idx))
         }
 
+        for (const view of this.managedViews()) await this.db.execute(this.viewSql(view))
+
         if (destructive) {
+            for (const viewName of dbViews.keys()) {
+                if (!this.tables.has(viewName)) await this.db.execute(`DROP VIEW IF EXISTS ${q(viewName)}`)
+            }
             for (const tableName of dbTableNames) {
                 if (!this.tables.has(tableName)) await this.dropTable(tableName)
             }
@@ -821,7 +882,7 @@ export class TauriORM<
     $with(alias: string): {
         as: (query: SelectQueryBuilder<any, any>) => WithQueryBuilder
     } {
-        const withBuilder = new WithQueryBuilder(this.kysely)
+        const withBuilder = new WithQueryBuilder(this.kysely, this.relationsOf)
         return {
             as: (query: SelectQueryBuilder<any, any>) => {
                 withBuilder.with(alias, query)
@@ -963,7 +1024,12 @@ export class TauriORM<
                 .sort((a, b) => a.name.localeCompare(b.name))
             // `extra` only when present, so signatures of existing schemas don't change
             const extra = tbl._.extra.map((e) => (e.kind === 'index' ? this.indexSql(tbl, e) : this.constraintSql(e)))
-            return { table: tbl._.name, columns: cols, ...(extra.length > 0 && { extra }) }
+            return {
+                table: tbl._.name,
+                columns: cols,
+                ...(extra.length > 0 && { extra }),
+                ...(tbl._.view?.definition && { view: this.viewSql(tbl) }),
+            }
         })
         entries.sort((a, b) => a.table.localeCompare(b.table))
         return JSON.stringify(entries)

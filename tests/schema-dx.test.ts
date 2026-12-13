@@ -102,6 +102,7 @@ describe('DDL and runtime behavior', () => {
         const check = await orm.checkMigration()
         expect(check.changes).toEqual({
             tablesToCreate: [], tablesToRecreate: [], tablesToDrop: [], columnsToAdd: [], indexesToCreate: [], indexesToDrop: [],
+    viewsToCreate: [], viewsToDrop: [],
         })
     })
 

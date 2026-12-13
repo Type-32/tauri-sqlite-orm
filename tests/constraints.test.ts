@@ -24,6 +24,7 @@ afterAll(() => {
 
 const noChanges = {
     tablesToCreate: [], tablesToRecreate: [], tablesToDrop: [], columnsToAdd: [], indexesToCreate: [], indexesToDrop: [],
+    viewsToCreate: [], viewsToDrop: [],
 }
 const sqlOf = async (db: MockDatabase, name: string) =>
     (await db.select<{ sql: string }[]>(`SELECT sql FROM sqlite_master WHERE name = ?`, [name]))[0]?.sql

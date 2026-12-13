@@ -1,7 +1,32 @@
-import { Expression, Kysely, sql, SqlBool } from 'kysely'
+import { Expression, Kysely, QueryCreator, sql, SqlBool } from 'kysely'
 import { and, Condition } from '../operators'
 import { AnySQLiteColumn, AnyTable, InferSelectModel, RelationConfig } from '../types'
-import { deserializeValue } from '../serialization'
+import { deserializeValue, displayParameters } from '../serialization'
+import { QueryBuilderError } from '../errors'
+import type { Placeholder } from '../placeholder'
+import { runCompiled, type PlaceholderValues } from './query-base'
+
+type SetOperator = 'union' | 'unionAll' | 'intersect' | 'except'
+
+/** A select compiled once; `execute` / `all` return rows, `get` the first row. */
+export interface PreparedSelect<TRow> {
+    execute(values?: PlaceholderValues): Promise<TRow[]>
+    all(values?: PlaceholderValues): Promise<TRow[]>
+    get(values?: PlaceholderValues): Promise<TRow | undefined>
+}
+
+const setOperation =
+    (operator: SetOperator) =>
+    <Q extends SelectQueryBuilder<any, any>>(first: Q, ...rest: SelectQueryBuilder<any, any>[]): Q => {
+        for (const query of rest) first[operator](query)
+        return first
+    }
+
+/** Standalone set operations: `union(a, b, c)` is `a.union(b).union(c)`. */
+export const union = setOperation('union')
+export const unionAll = setOperation('unionAll')
+export const intersect = setOperation('intersect')
+export const except = setOperation('except')
 
 /** Map DB column names to TypeScript property names for a table */
 function getDbNameToTsName(table: AnyTable): Record<string, string> {
@@ -78,9 +103,9 @@ export class SelectQueryBuilder<
     private _columns?: TSelectedColumns
     private _includeRelations: IncludeRelations<TTable> = {} as IncludeRelations<TTable>
     private _manualJoins: Array<{
-        type: 'LEFT' | 'INNER' | 'RIGHT'
+        type: 'leftJoin' | 'innerJoin' | 'rightJoin' | 'fullJoin' | 'crossJoin'
         table: AnyTable
-        condition: Expression<SqlBool>
+        condition?: Expression<SqlBool>
         alias: string
     }> = []
     private _isDistinct = false
@@ -88,16 +113,22 @@ export class SelectQueryBuilder<
     private _hasLimit = false
     private _hasOffset = false
     private _rootAlias = ''
-    /** Joins/extras are added to `_builder` once; count(), toSQL() and execute() may all trigger it. */
+    /** Joins/extras are added to `_builder` once; toSQL() and execute() may both trigger it. */
     private _applied = false
     private _extras?: (rootAlias: string) => Record<string, Expression<unknown>>
+    /** Applied when the query is finalized, so a column orderBy can refer to a compound select's output names. */
+    private _orderBy: { by: AnySQLiteColumn | Expression<unknown>; direction?: 'asc' | 'desc' }[] = []
+    private _orderApplied = false
+    private _setOps: { operator: SetOperator; query: SelectQueryBuilder<any, any> }[] = []
 
     constructor(
         private readonly kysely: Kysely<any>,
         table: TTable,
         columns?: TSelectedColumns,
         /** Relations of a table, from the ORM instance (`{ relations }`) or, deprecated, attached by defineRelations(). */
-        private readonly relationsOf: (table: AnyTable) => Record<string, RelationConfig> = (t) => t._.relations
+        private readonly relationsOf: (table: AnyTable) => Record<string, RelationConfig> = (t) => t._.relations,
+        /** Builds the query; differs from `kysely` (which runs it) when CTEs are attached via `$with()`. */
+        private readonly creator: QueryCreator<any> = kysely
     ) {
         this._table = table
         this._columns = columns
@@ -111,7 +142,12 @@ export class SelectQueryBuilder<
         )
         this._includedColumnAliases = colSelections
 
-        this._builder = kysely.selectFrom(table._.name).select(colSelections as any)
+        this._builder = creator.selectFrom(table._.name).select(colSelections as any)
+    }
+
+    /** Drizzle compatibility: builders are already reusable for conditional chaining. */
+    $dynamic(): this {
+        return this
     }
 
     distinct(): this {
@@ -127,26 +163,56 @@ export class SelectQueryBuilder<
 
     /** `orderBy(column, 'desc')` or `orderBy(desc(column))`; an expression keeps its own direction unless one is passed. */
     orderBy(column: AnySQLiteColumn | Expression<any>, direction?: 'asc' | 'desc'): this {
-        if ('toOperationNode' in column) {
-            this._builder = direction
-                ? this._builder.orderBy(column, direction)
-                : this._builder.orderBy(column)
-        } else {
-            const table = column.__table?._.name ?? this._table._.name
-            this._builder = this._builder.orderBy(sql.ref(`${table}.${column._.name}`), direction ?? 'asc')
-        }
+        this._orderBy.push({ by: column, direction })
         return this
     }
 
-    limit(count: number): this {
+    private applyOrderBy(): void {
+        if (this._orderApplied) return
+        this._orderApplied = true
+        for (const { by, direction } of this._orderBy) {
+            if ('toOperationNode' in by) {
+                this._builder = direction ? this._builder.orderBy(by, direction) : this._builder.orderBy(by)
+                continue
+            }
+            const table = by.__table?._.name ?? this._table._.name
+            // A compound select (union, …) can only be ordered by its output names, which are the projection
+            // aliases including their quote characters (`"users.name"`)
+            const target = this._setOps.length > 0 ? sql.id(`"${table}.${by._.name}"`) : sql.ref(`${table}.${by._.name}`)
+            this._builder = this._builder.orderBy(target, direction ?? 'asc')
+        }
+    }
+
+    limit(count: number | Placeholder): this {
         this._hasLimit = true
         this._builder = this._builder.limit(count)
         return this
     }
 
-    offset(count: number): this {
+    offset(count: number | Placeholder): this {
         this._hasOffset = true
         this._builder = this._builder.offset(count)
+        return this
+    }
+
+    /** Compound select: rows come back shaped like this query's table (columns are matched by position). */
+    union(query: SelectQueryBuilder<any, any>): this {
+        this._setOps.push({ operator: 'union', query })
+        return this
+    }
+
+    unionAll(query: SelectQueryBuilder<any, any>): this {
+        this._setOps.push({ operator: 'unionAll', query })
+        return this
+    }
+
+    intersect(query: SelectQueryBuilder<any, any>): this {
+        this._setOps.push({ operator: 'intersect', query })
+        return this
+    }
+
+    except(query: SelectQueryBuilder<any, any>): this {
+        this._setOps.push({ operator: 'except', query })
         return this
     }
 
@@ -164,26 +230,39 @@ export class SelectQueryBuilder<
         return this
     }
 
-    leftJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
-        this._manualJoins.push({ type: 'LEFT', table, condition, alias })
+    private join(type: 'leftJoin' | 'innerJoin' | 'rightJoin' | 'fullJoin' | 'crossJoin', table: AnyTable, alias: string, condition?: Expression<SqlBool>): this {
+        this._manualJoins.push({ type, table, condition, alias })
         const aliasedCols = Object.values(table._.columns).map(
             (col) => `${alias}.${col._.name} as "${alias}.${col._.name}"`
         )
-        this._builder = this._builder
-            .leftJoin(`${table._.name} as ${alias}`, (join: any) => join.on(condition))
-            .select(aliasedCols as any)
+        const target = `${table._.name} as ${alias}`
+        this._builder = (type === 'crossJoin'
+            ? this._builder.crossJoin(target)
+            : this._builder[type](target, (join: any) => join.on(condition))
+        ).select(aliasedCols as any)
         return this
     }
 
+    leftJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
+        return this.join('leftJoin', table, alias, condition)
+    }
+
     innerJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
-        this._manualJoins.push({ type: 'INNER', table, condition, alias })
-        const aliasedCols = Object.values(table._.columns).map(
-            (col) => `${alias}.${col._.name} as "${alias}.${col._.name}"`
-        )
-        this._builder = this._builder
-            .innerJoin(`${table._.name} as ${alias}`, (join: any) => join.on(condition))
-            .select(aliasedCols as any)
-        return this
+        return this.join('innerJoin', table, alias, condition)
+    }
+
+    /** RIGHT JOIN (SQLite ≥ 3.39). */
+    rightJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
+        return this.join('rightJoin', table, alias, condition)
+    }
+
+    /** FULL OUTER JOIN (SQLite ≥ 3.39). */
+    fullJoin<T extends AnyTable>(table: T, condition: Expression<SqlBool>, alias: string): this {
+        return this.join('fullJoin', table, alias, condition)
+    }
+
+    crossJoin<T extends AnyTable>(table: T, alias: string): this {
+        return this.join('crossJoin', table, alias)
     }
 
     /** @deprecated Use `orm.query.<table>.findMany({ with })`, which also types the loaded relations. */
@@ -220,7 +299,11 @@ export class SelectQueryBuilder<
     private applyIncludes(): void {
         if (this._applied) return
         this._applied = true
+        this.applyOrderBy()
         const hasIncludes = Object.values(this._includeRelations).some((i) => i)
+        if (hasIncludes && this._setOps.length > 0) {
+            throw new QueryBuilderError('Relations (include / with) cannot be combined with union / intersect / except')
+        }
         const baseTableName = this._table._.name
         const needsSubquery =
             hasIncludes &&
@@ -243,7 +326,7 @@ export class SelectQueryBuilder<
                 sql.ref(`${this._table._.name}.${c._.name}`).as(c._.name)
             )
             const subquery = this._builder.clearSelect().select(subSelect as any)
-            this._builder = this.kysely.selectFrom(subquery.as('_base'))
+            this._builder = this.creator.selectFrom(subquery.as('_base'))
             for (let i = 0; i < selected.length; i++) {
                 const col = selected[i]
                 const outAlias = baseAliases[i]
@@ -327,12 +410,31 @@ export class SelectQueryBuilder<
                 this._builder = this._builder.select(sql`${expr}`.as(`${baseTableName}.${key}`))
             }
         }
+
+        for (const { operator, query } of this._setOps) {
+            this._builder = this._builder[operator](query.toKyselyExpression())
+        }
+    }
+
+    private async run(builder: any, values?: PlaceholderValues): Promise<any[]> {
+        return (await runCompiled(this.kysely, builder.compile(), values)).rows
     }
 
     async execute(): Promise<InferSelectModel<TTable>[]> {
         this.applyIncludes()
-        const rawResults = await this._builder.execute()
+        return this.processRows(await this.run(this._builder))
+    }
 
+    /** Compile once; each execute binds `sql.placeholder()` values: `prepared.execute({ id: 1 })`. */
+    prepare(): PreparedSelect<InferSelectModel<TTable>> {
+        this.applyIncludes()
+        const compiled = this._builder.compile()
+        const all = async (values?: PlaceholderValues) =>
+            this.processRows((await runCompiled(this.kysely, compiled, values)).rows)
+        return { execute: all, all, get: async (values) => (await all(values))[0] }
+    }
+
+    private processRows(rawResults: any[]): InferSelectModel<TTable>[] {
         const hasIncludes = Object.values(this._includeRelations).some((i) => i)
         if (hasIncludes) {
             return this.processRelationResults(rawResults) as InferSelectModel<TTable>[]
@@ -526,22 +628,17 @@ export class SelectQueryBuilder<
         return this.get()
     }
 
+    // exists / count / pluck read the root table only: relation joins would multiply rows
+
     async exists(): Promise<boolean> {
-        this.applyIncludes()
-        const compiledResult = await this._builder
-            .clearSelect()
-            .select(sql.raw('1').as('__exists__'))
-            .limit(1)
-            .execute()
+        const compiledResult = await this.run(
+            this._builder.clearSelect().select(sql.raw('1').as('__exists__')).limit(1)
+        )
         return compiledResult.length > 0
     }
 
     async count(): Promise<number> {
-        this.applyIncludes()
-        const result = await this._builder
-            .clearSelect()
-            .select(sql<number>`COUNT(*)`.as('count'))
-            .execute()
+        const result = await this.run(this._builder.clearSelect().select(sql<number>`COUNT(*)`.as('count')))
         const row = result[0] as Record<string, any> | undefined
         const val = row ? (row['"count"'] ?? row.count) : undefined
         return Number(val ?? 0)
@@ -550,15 +647,12 @@ export class SelectQueryBuilder<
     async pluck<K extends keyof TTable['_']['columns']>(
         column: K
     ): Promise<InferSelectModel<TTable>[K][]> {
-        this.applyIncludes()
+        this.applyOrderBy()
         const col = this._table._.columns[column as string]
         const alias = col._.name
-        const results = await this._builder
-            .clearSelect()
-            .select(
-                sql.raw(`${this._table._.name}.${alias}`).as(alias)
-            )
-            .execute()
+        const results = await this.run(
+            this._builder.clearSelect().select(sql.ref(`${this._table._.name}.${alias}`).as(alias))
+        )
         return results.map((row: any) => {
             const val = row['"' + alias + '"'] ?? row[alias]
             return col ? deserializeValue(val, col) : val
@@ -599,11 +693,33 @@ export class SelectQueryBuilder<
     toSQL(): { sql: string; params: any[] } {
         this.applyIncludes()
         const compiled = this._builder.compile()
-        return { sql: compiled.sql, params: [...compiled.parameters] }
+        return { sql: compiled.sql, params: displayParameters(compiled.parameters) }
     }
 
     toKyselyExpression(): Expression<any> {
         this.applyIncludes()
         return this._builder
+    }
+
+    /** @internal Selected column keys, in projection order (INSERT … SELECT). */
+    selectedKeys(): string[] {
+        return this._columns ? this._columns.map(String) : Object.keys(this._table._.columns)
+    }
+
+    /** @internal Selected columns keyed by property name (a view's columns). */
+    selectedColumns(): Record<string, AnySQLiteColumn> {
+        return Object.fromEntries(this.selectedKeys().map((key) => [key, this._table._.columns[key]]))
+    }
+
+    /** @internal This query with plain column names (`AS "name"`), for CREATE VIEW and CTEs. */
+    plainSelect(): Expression<unknown> {
+        if (Object.values(this._includeRelations).some(Boolean) || this._manualJoins.length > 0 || this._extras) {
+            throw new QueryBuilderError('A view or CTE query cannot use relations, joins or extras')
+        }
+        this.applyIncludes()
+        const columns = this.selectedKeys().map((key) => this._table._.columns[key])
+        return this._builder
+            .clearSelect()
+            .select(columns.map((c) => sql.ref(`${this._table._.name}.${c._.name}`).as(c._.name)))
     }
 }

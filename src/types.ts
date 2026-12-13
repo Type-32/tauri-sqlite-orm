@@ -1,5 +1,6 @@
 // Core Types
-import type { RawBuilder } from 'kysely'
+import type { Expression, RawBuilder } from 'kysely'
+import type { Placeholder } from './placeholder'
 import type { SQLiteColumn, Table } from './orm'
 import type { Condition } from './operators'
 
@@ -99,6 +100,15 @@ export type InferInsertModel<T extends AnyTable> = {
 } & {
     [K in InsertableKeys<T['_']['columns']> as IsOptionalOnInsert<T['_']['columns'][K]> extends true ? K : never]?: ExtractColumnType<T['_']['columns'][K]>
 }
+/** A value in insert / update data: the column's type, a placeholder, another column, or a `sql` expression. */
+export type SQLValue<V> = V | Placeholder | AnySQLiteColumn | Expression<unknown>
+
+/** What `insert().values()` accepts: the insert model, with placeholders, columns and `sql` allowed as values. */
+export type InsertData<T extends AnyTable> = { [K in keyof InferInsertModel<T>]: SQLValue<InferInsertModel<T>[K]> }
+
+/** What `update().set()` and `onConflictDoUpdate({ set })` accept. */
+export type UpdateData<T extends AnyTable> = Partial<InsertData<T>>
+
 export type RelationType = 'one' | 'many'
 
 /** A column chained with its junction-table column via `.through()` for many-to-many relations. */

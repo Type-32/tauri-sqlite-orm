@@ -1,26 +1,51 @@
-import { Kysely } from 'kysely'
-import { InferInsertModel } from '../types'
-import { AnySQLiteColumn, AnyTable, InferSelectModel } from '../types'
+import { isExpression, Kysely, QueryCreator, QueryResult, sql } from 'kysely'
+import { AnySQLiteColumn, AnyTable, InferSelectModel, InsertData, UpdateData } from '../types'
 import { InsertValidationError } from '../errors'
-import { serializeValue, deserializeValue } from '../serialization'
+import { DeferredParam, deserializeValue, displayParameters, isColumn, serializeValue } from '../serialization'
+import type { Condition } from '../operators'
+import type { SelectQueryBuilder } from './select'
+import { runCompiled, type PlaceholderValues, type PreparedQuery } from './query-base'
+
+type InsertResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, any>)[]
+
+/** A value for INSERT / UPDATE SET: another column, a `sql` expression, or a value serialized for `column`. */
+export function assignmentValue(value: unknown, column: AnySQLiteColumn): unknown {
+    if (isColumn(value)) return sql.ref(`${value.__table!._.name}.${value._.name}`)
+    if (isExpression(value)) return value
+    return serializeValue(value, column)
+}
 
 export class InsertQueryBuilder<T extends AnyTable> {
-    private _builder: any
     private _table: T
-    private _dataSets: InferInsertModel<T>[] = []
+    private _dataSets: InsertData<T>[] = []
+    private _source?: SelectQueryBuilder<AnyTable, any>
     private _returningColumns: (keyof T['_']['columns'])[] = []
-    private _onConflictAction: 'nothing' | 'update' | null = null
-    private _conflictTarget: AnySQLiteColumn[] = []
-    private _updateSet: Partial<InferInsertModel<T>> = {}
-
-    constructor(private readonly kysely: Kysely<any>, table: T) {
-        this._table = table
-        this._builder = kysely.insertInto(table._.name)
+    private _onConflict?: {
+        action: 'nothing' | 'update'
+        target: AnySQLiteColumn[]
+        set?: UpdateData<T>
+        targetWhere?: Condition
+        setWhere?: Condition
     }
 
-    values(data: InferInsertModel<T> | InferInsertModel<T>[]): this {
+    constructor(
+        private readonly kysely: Kysely<any>,
+        table: T,
+        /** Builds the query; differs from `kysely` (which runs it) when CTEs are attached via `$with()`. */
+        private readonly creator: QueryCreator<any> = kysely
+    ) {
+        this._table = table
+    }
+
+    values(data: InsertData<T> | InsertData<T>[]): this {
         const arr = Array.isArray(data) ? data : [data]
         this._dataSets.push(...arr)
+        return this
+    }
+
+    /** INSERT … SELECT: the query's selected column keys must exist on this table (matched by key). */
+    select(query: SelectQueryBuilder<AnyTable, any>): this {
+        this._source = query
         return this
     }
 
@@ -30,29 +55,41 @@ export class InsertQueryBuilder<T extends AnyTable> {
     }
 
     onConflictDoNothing(target?: AnySQLiteColumn | AnySQLiteColumn[]): this {
-        this._onConflictAction = 'nothing'
-        if (target) {
-            this._conflictTarget = Array.isArray(target) ? target : [target]
+        this._onConflict = { action: 'nothing', target: target ? (Array.isArray(target) ? target : [target]) : [] }
+        return this
+    }
+
+    /**
+     * Upsert. `targetWhere` is the conflict target's index predicate (partial unique index); `setWhere` limits which
+     * conflicting rows are updated. Use sql`excluded.<column>` to refer to the row being inserted.
+     */
+    onConflictDoUpdate(config: {
+        target: AnySQLiteColumn | AnySQLiteColumn[]
+        set: UpdateData<T>
+        targetWhere?: Condition
+        setWhere?: Condition
+    }): this {
+        this._onConflict = {
+            action: 'update',
+            target: Array.isArray(config.target) ? config.target : [config.target],
+            set: config.set,
+            targetWhere: config.targetWhere,
+            setWhere: config.setWhere,
         }
         return this
     }
 
-    onConflictDoUpdate(config: {
-        target: AnySQLiteColumn | AnySQLiteColumn[]
-        set: Partial<InferInsertModel<T>>
-    }): this {
-        this._onConflictAction = 'update'
-        this._conflictTarget = Array.isArray(config.target) ? config.target : [config.target]
-        this._updateSet = config.set
+    /** Drizzle compatibility: builders are already reusable for conditional chaining. */
+    $dynamic(): this {
         return this
     }
 
-    private processDefaults(data: InferInsertModel<T>): Partial<InferInsertModel<T>> {
-        const out: Partial<InferInsertModel<T>> = { ...data }
+    /** Fills `$defaultFn` columns; the function runs per execution, also for prepared queries. */
+    private processDefaults(data: InsertData<T>): Record<string, unknown> {
+        const out: Record<string, unknown> = { ...data }
         for (const [key, column] of Object.entries(this._table._.columns)) {
-            if ((out as any)[key] === undefined && column.options.$defaultFn) {
-                ;(out as any)[key] = column.options.$defaultFn()
-            }
+            const defaultFn = column.options.$defaultFn
+            if (out[key] === undefined && defaultFn) out[key] = new DeferredParam(() => serializeValue(defaultFn(), column))
         }
         return out
     }
@@ -75,70 +112,76 @@ export class InsertQueryBuilder<T extends AnyTable> {
         }) as InferSelectModel<T>[]
     }
 
-    private valuesBuilder() {
-        const processed = this._dataSets.map((d) => this.serializeDataSet(this.processDefaults(d)))
-        // A single row of only defaults needs `DEFAULT VALUES`; `() VALUES ()` is a syntax error.
-        if (processed.length === 1 && Object.keys(processed[0]).length === 0) return this._builder.defaultValues()
-        return this._builder.values(processed.length === 1 ? processed[0] : processed)
-    }
-
-    private serializeDataSet(data: Partial<InferInsertModel<T>>): Record<string, any> {
-        const out: Record<string, any> = {}
+    private serializeDataSet(data: Record<string, unknown>): Record<string, unknown> {
+        const out: Record<string, unknown> = {}
         for (const [key, value] of Object.entries(data)) {
             const column = this._table._.columns[key]
-            out[column ? column._.name : key] = column ? serializeValue(value, column) : value
+            out[column ? column._.name : key] = column ? assignmentValue(value, column) : value
         }
         return out
     }
 
-    async execute(): Promise<
-        T extends AnyTable ? (InferSelectModel<T> & Record<string, any>)[] : never
-    > {
-        if (this._dataSets.length === 0) {
-            throw new InsertValidationError(
-                'No data provided for insert. Use .values() to provide data.'
-            )
+    private buildQuery() {
+        let builder: any = this.creator.insertInto(this._table._.name)
+        if (this._source) {
+            const keys = this._source.selectedKeys()
+            const missing = keys.filter((k) => !this._table._.columns[k])
+            if (missing.length > 0) {
+                throw new InsertValidationError(`INSERT … SELECT: "${this._table._.name}" has no column(s) ${missing.join(', ')}`)
+            }
+            builder = builder
+                .columns(keys.map((k) => this._table._.columns[k]._.name))
+                .expression(this._source.toKyselyExpression())
+        } else {
+            if (this._dataSets.length === 0) {
+                throw new InsertValidationError('No data provided for insert. Use .values() to provide data.')
+            }
+            const rows = this._dataSets.map((d) => this.serializeDataSet(this.processDefaults(d)))
+            // A single row of only defaults needs `DEFAULT VALUES`; `() VALUES ()` is a syntax error.
+            builder =
+                rows.length === 1 && Object.keys(rows[0]).length === 0
+                    ? builder.defaultValues()
+                    : builder.values(rows.length === 1 ? rows[0] : rows)
         }
 
-        let builder = this.valuesBuilder()
-
-        if (this._onConflictAction === 'nothing') {
-            if (this._conflictTarget.length > 0) {
-                const targetCols = this._conflictTarget.map((c) => c._.name)
-                builder = builder.onConflict((oc: any) =>
-                    oc.columns(targetCols).doNothing()
-                )
-            } else {
-                builder = builder.onConflict((oc: any) => oc.doNothing())
-            }
-        } else if (this._onConflictAction === 'update') {
-            const targetCols = this._conflictTarget.map((c) => c._.name)
-            const updateData = this.serializeDataSet(this._updateSet as any)
-            builder = builder.onConflict((oc: any) =>
-                oc.columns(targetCols).doUpdateSet(updateData)
-            )
+        const conflict = this._onConflict
+        if (conflict) {
+            const targetCols = conflict.target.map((c) => c._.name)
+            builder = builder.onConflict((oc: any) => {
+                let target = targetCols.length > 0 ? oc.columns(targetCols) : oc
+                if (conflict.targetWhere) target = target.where(conflict.targetWhere)
+                if (conflict.action === 'nothing') return target.doNothing()
+                const update = target.doUpdateSet(this.serializeDataSet(conflict.set ?? {}))
+                return conflict.setWhere ? update.where(conflict.setWhere) : update
+            })
         }
 
         if (this._returningColumns.length > 0) {
-            const cols = this._returningColumns.map(
-                (k) => this._table._.columns[k as string]._.name
-            )
-            const rows = await builder.returning(cols).execute()
-            return this.mapReturningRows(rows) as any
+            builder = builder.returning(this._returningColumns.map((k) => this._table._.columns[k as string]._.name))
         }
+        return builder
+    }
 
-        const result = await builder.executeTakeFirst()
+    private mapResult(result: QueryResult<any>): InsertResult<T> {
+        if (this._returningColumns.length > 0) return this.mapReturningRows(result.rows) as InsertResult<T>
         return [
-            {
-                lastInsertId: Number(result?.insertId ?? 0),
-                rowsAffected: Number(result?.numInsertedOrUpdatedRows ?? 0),
-            },
-        ] as any
+            { lastInsertId: Number(result.insertId ?? 0), rowsAffected: Number(result.numAffectedRows ?? 0) },
+        ] as unknown as InsertResult<T>
+    }
+
+    async execute(): Promise<InsertResult<T>> {
+        return this.mapResult(await runCompiled(this.kysely, this.buildQuery().compile()))
+    }
+
+    /** Compile once; each execute binds `sql.placeholder()` values and re-runs `$defaultFn`s. */
+    prepare(): PreparedQuery<InsertResult<T>> {
+        const compiled = this.buildQuery().compile()
+        return { execute: async (values?: PlaceholderValues) => this.mapResult(await runCompiled(this.kysely, compiled, values)) }
     }
 
     async returningAll(): Promise<InferSelectModel<T>[]> {
         const allCols = Object.keys(this._table._.columns) as (keyof T['_']['columns'])[]
-        return this.returning(...allCols).execute() as any
+        return this.returning(...allCols).execute() as Promise<InferSelectModel<T>[]>
     }
 
     async returningFirst(): Promise<InferSelectModel<T> | undefined> {
@@ -147,37 +190,7 @@ export class InsertQueryBuilder<T extends AnyTable> {
     }
 
     toSQL(): { sql: string; params: any[] } {
-        if (this._dataSets.length === 0) {
-            throw new InsertValidationError(
-                'No data provided for insert. Use .values() to provide data.'
-            )
-        }
-        let builder = this.valuesBuilder()
-
-        if (this._onConflictAction === 'nothing') {
-            if (this._conflictTarget.length > 0) {
-                builder = builder.onConflict((oc: any) =>
-                    oc.columns(this._conflictTarget.map((c) => c._.name)).doNothing()
-                )
-            } else {
-                builder = builder.onConflict((oc: any) => oc.doNothing())
-            }
-        } else if (this._onConflictAction === 'update') {
-            const updateData = this.serializeDataSet(this._updateSet as any)
-            builder = builder.onConflict((oc: any) =>
-                oc
-                    .columns(this._conflictTarget.map((c) => c._.name))
-                    .doUpdateSet(updateData)
-            )
-        }
-
-        if (this._returningColumns.length > 0) {
-            builder = builder.returning(
-                this._returningColumns.map((k) => this._table._.columns[k as string]._.name)
-            )
-        }
-
-        const compiled = builder.compile()
-        return { sql: compiled.sql, params: [...compiled.parameters] }
+        const compiled = this.buildQuery().compile()
+        return { sql: compiled.sql, params: displayParameters(compiled.parameters) }
     }
 }

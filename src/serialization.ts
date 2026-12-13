@@ -3,12 +3,51 @@
  */
 
 import { AnySQLiteColumn } from './types'
+import { Placeholder } from './placeholder'
+import { QueryBuilderError } from './errors'
+
+/**
+ * A query parameter resolved when the query runs (not when it's built): a placeholder bound to the column it's
+ * compared with or assigned to, or a `$defaultFn` / `$onUpdateFn` value that must be fresh on every execution.
+ */
+export class DeferredParam {
+    constructor(
+        readonly resolve: (values: Record<string, unknown>) => unknown,
+        /** Set for placeholders; shown by toSQL(). */
+        readonly placeholder?: Placeholder
+    ) {}
+}
+
+/** A column object used as a value (`eq(posts.userId, users.id)`, `set({ total: orders.amount })`). */
+export const isColumn = (value: unknown): value is AnySQLiteColumn =>
+    typeof value === 'object' && value !== null && '__table' in value && 'options' in value && '_' in value
+
+function placeholderValue(values: Record<string, unknown>, name: string): unknown {
+    if (!(name in values)) throw new QueryBuilderError(`No value for placeholder "${name}"; pass it to execute()`)
+    return values[name]
+}
+
+/** Resolve placeholders and deferred values in compiled parameters. */
+export function bindParameters(parameters: readonly unknown[], values: Record<string, unknown>): unknown[] {
+    return parameters.map((p) =>
+        p instanceof DeferredParam ? p.resolve(values) : p instanceof Placeholder ? placeholderValue(values, p.name) : p
+    )
+}
+
+/** Parameters for toSQL(): deferred defaults resolved, placeholders left as `Placeholder` objects. */
+export function displayParameters(parameters: readonly unknown[]): unknown[] {
+    return parameters.map((p) => (p instanceof DeferredParam ? (p.placeholder ?? p.resolve({})) : p))
+}
 
 /**
  * Serialize JavaScript value to SQLite-compatible format
  * Used for INSERT and UPDATE operations
  */
 export function serializeValue(value: any, column: AnySQLiteColumn): any {
+    if (value instanceof DeferredParam) return value
+    if (value instanceof Placeholder) {
+        return new DeferredParam((values) => serializeValue(placeholderValue(values, value.name), column), value)
+    }
     // Handle null/undefined
     if (value === null || value === undefined) {
         return null

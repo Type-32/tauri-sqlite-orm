@@ -1,36 +1,89 @@
-import { Kysely, sql } from 'kysely'
-import { InferInsertModel } from '../types'
-import { AnyTable, InferSelectModel } from '../types'
-import { MissingWhereClauseError, UpdateValidationError, ColumnNotFoundError } from '../errors'
-import { serializeValue, deserializeValue } from '../serialization'
-import { Condition } from '../operators'
+import { Expression, Kysely, QueryCreator, QueryResult, sql } from 'kysely'
+import { AnySQLiteColumn, AnyTable, InferSelectModel, UpdateData } from '../types'
+import { MissingWhereClauseError, UpdateValidationError, ColumnNotFoundError, QueryBuilderError } from '../errors'
+import { DeferredParam, deserializeValue, displayParameters, serializeValue } from '../serialization'
+import { and, Condition } from '../operators'
+import type { Placeholder } from '../placeholder'
+import { assignmentValue } from './insert'
+import { runCompiled, type PlaceholderValues, type PreparedQuery } from './query-base'
+
+type UpdateResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, any>)[]
+
+/** ORDER BY item for UPDATE / DELETE: a column of the table, or an expression (`desc(posts.id)`). */
+export function orderByExpression(table: AnyTable, by: AnySQLiteColumn | Expression<unknown>, direction?: 'asc' | 'desc'): Expression<unknown> {
+    if ('toOperationNode' in by) return direction ? sql`${by} ${sql.raw(direction.toUpperCase())}` : by
+    return sql`${sql.ref(`${by.__table?._.name ?? table._.name}.${by._.name}`)} ${sql.raw((direction ?? 'asc').toUpperCase())}`
+}
+
+/**
+ * Apply WHERE, and LIMIT (with its ORDER BY) as `rowid IN (SELECT rowid … ORDER BY … LIMIT n)`: the SQLite bundled
+ * with plugin-sql is built without SQLITE_ENABLE_UPDATE_DELETE_LIMIT, so `UPDATE … LIMIT` is a syntax error there.
+ * Without a limit, ORDER BY doesn't change which rows are affected and is left out.
+ */
+export function applyFilters(
+    builder: any,
+    creator: QueryCreator<any>,
+    table: AnyTable,
+    conditions: Condition[],
+    orderBy: Expression<unknown>[],
+    limit: number | Placeholder | undefined
+): any {
+    if (limit === undefined) return conditions.length > 0 ? builder.where(and(...conditions)) : builder
+    let rows = creator.selectFrom(table._.name).select(sql.ref('rowid').as('rowid'))
+    if (conditions.length > 0) rows = rows.where(and(...conditions))
+    for (const expr of orderBy) rows = rows.orderBy(expr)
+    // A Placeholder limit stays a bound parameter until execute()
+    return builder.where('rowid', 'in', rows.limit(limit as number))
+}
 
 export class UpdateQueryBuilder<T extends AnyTable> {
-    private _builder: any
     private _table: T
-    private _updateData: Partial<InferInsertModel<T>> = {}
+    private _updateData: UpdateData<T> = {}
     private _returningColumns: (keyof T['_']['columns'])[] = []
-    private _hasWhereClause = false
+    private _conditions: Condition[] = []
     private _allowGlobal = false
+    private _from?: AnyTable
+    private _orderBy: Expression<unknown>[] = []
+    private _limit?: number | Placeholder
     private _incrementDecrementOps: Array<{
         column: string
         op: 'increment' | 'decrement'
         value: number
     }> = []
 
-    constructor(private readonly kysely: Kysely<any>, table: T) {
+    constructor(
+        private readonly kysely: Kysely<any>,
+        table: T,
+        /** Builds the query; differs from `kysely` (which runs it) when CTEs are attached via `$with()`. */
+        private readonly creator: QueryCreator<any> = kysely
+    ) {
         this._table = table
-        this._builder = kysely.updateTable(table._.name)
     }
 
-    set(data: Partial<InferInsertModel<T>>): this {
+    /** Values may be literals, other columns (`orders.total`), or `sql` expressions. */
+    set(data: UpdateData<T>): this {
         this._updateData = { ...this._updateData, ...data }
         return this
     }
 
     where(condition: Condition): this {
-        this._hasWhereClause = true
-        this._builder = this._builder.where(condition)
+        this._conditions.push(condition)
+        return this
+    }
+
+    /** UPDATE … FROM (SQLite ≥ 3.33): reference `table`'s columns in `set()` and `where()`. */
+    from(table: AnyTable): this {
+        this._from = table
+        return this
+    }
+
+    orderBy(column: AnySQLiteColumn | Expression<unknown>, direction?: 'asc' | 'desc'): this {
+        this._orderBy.push(orderByExpression(this._table, column, direction))
+        return this
+    }
+
+    limit(count: number | Placeholder): this {
+        this._limit = count
         return this
     }
 
@@ -58,6 +111,11 @@ export class UpdateQueryBuilder<T extends AnyTable> {
         return this
     }
 
+    /** Drizzle compatibility: builders are already reusable for conditional chaining. */
+    $dynamic(): this {
+        return this
+    }
+
     private mapReturningRows(rows: any[]): InferSelectModel<T>[] {
         const dbNameToTs: Record<string, string> = {}
         for (const [tsName, col] of Object.entries(this._table._.columns)) {
@@ -76,71 +134,75 @@ export class UpdateQueryBuilder<T extends AnyTable> {
         }) as InferSelectModel<T>[]
     }
 
-    private buildSetClause(): Record<string, any> {
-        const finalData: Partial<InferInsertModel<T>> = { ...this._updateData }
+    private buildSetClause(): Record<string, unknown> {
+        const finalData: Record<string, unknown> = { ...this._updateData }
 
         for (const [key, column] of Object.entries(this._table._.columns)) {
-            if ((finalData as any)[key] === undefined && column.options.$onUpdateFn) {
-                ;(finalData as any)[key] = column.options.$onUpdateFn()
-            }
+            const onUpdate = column.options.$onUpdateFn
+            // Runs per execution, also for prepared queries
+            if (finalData[key] === undefined && onUpdate) finalData[key] = new DeferredParam(() => serializeValue(onUpdate(), column))
         }
 
         const entries = Object.entries(finalData)
-        const hasSetData = entries.length > 0
-        const hasOps = this._incrementDecrementOps.length > 0
-
-        if (!hasSetData && !hasOps) {
+        if (entries.length === 0 && this._incrementDecrementOps.length === 0) {
             throw new UpdateValidationError(
                 'Cannot execute an update query without a .set(), .increment(), or .decrement() call.'
             )
         }
 
-        const setMap: Record<string, any> = {}
-
+        const setMap: Record<string, unknown> = {}
         for (const [key, value] of entries) {
-            const column = (this._table._.columns as any)[key]
+            const column = this._table._.columns[key]
             if (!column) throw new ColumnNotFoundError(key, this._table._.name)
-            setMap[column._.name] = serializeValue(value, column)
+            setMap[column._.name] = assignmentValue(value, column)
         }
-
         for (const op of this._incrementDecrementOps) {
             const sign = op.op === 'increment' ? '+' : '-'
             setMap[op.column] = sql.raw(`${op.column} ${sign} ${op.value}`)
         }
-
         return setMap
     }
 
     /** @internal Throws unless `.where()` or `.allowGlobalOperation()` was called; shared by execute() and orm.batch(). */
     assertWhereClause(): void {
-        if (!this._hasWhereClause && !this._allowGlobal) {
+        if (this._conditions.length === 0 && !this._allowGlobal) {
             throw new MissingWhereClauseError('UPDATE', this._table._.name)
         }
     }
 
-    async execute(): Promise<
-        T extends AnyTable ? (InferSelectModel<T> & Record<string, any>)[] : never
-    > {
-        this.assertWhereClause()
-
-        const setMap = this.buildSetClause()
-        let builder = this._builder.set(setMap)
-
-        if (this._returningColumns.length > 0) {
-            const cols = this._returningColumns.map(
-                (k) => this._table._.columns[k as string]._.name
-            )
-            const rows = await builder.returning(cols).execute()
-            return this.mapReturningRows(rows) as any
+    private buildQuery() {
+        if (this._from && (this._orderBy.length > 0 || this._limit !== undefined)) {
+            throw new QueryBuilderError('UPDATE … FROM cannot be combined with orderBy() / limit()')
         }
+        let builder: any = this.creator.updateTable(this._table._.name).set(this.buildSetClause())
+        if (this._from) builder = builder.from(this._from._.name)
+        builder = applyFilters(builder, this.creator, this._table, this._conditions, this._orderBy, this._limit)
+        if (this._returningColumns.length > 0) {
+            builder = builder.returning(this._returningColumns.map((k) => this._table._.columns[k as string]._.name))
+        }
+        return builder
+    }
 
-        const result = await builder.executeTakeFirst()
-        return [{ rowsAffected: Number(result?.numUpdatedRows ?? 0) }] as any
+    private mapResult(result: QueryResult<any>): UpdateResult<T> {
+        if (this._returningColumns.length > 0) return this.mapReturningRows(result.rows) as UpdateResult<T>
+        return [{ rowsAffected: Number(result.numAffectedRows ?? 0) }] as unknown as UpdateResult<T>
+    }
+
+    async execute(): Promise<UpdateResult<T>> {
+        this.assertWhereClause()
+        return this.mapResult(await runCompiled(this.kysely, this.buildQuery().compile()))
+    }
+
+    /** Compile once; each execute binds `sql.placeholder()` values and re-runs `$onUpdateFn`s. */
+    prepare(): PreparedQuery<UpdateResult<T>> {
+        this.assertWhereClause()
+        const compiled = this.buildQuery().compile()
+        return { execute: async (values?: PlaceholderValues) => this.mapResult(await runCompiled(this.kysely, compiled, values)) }
     }
 
     async returningAll(): Promise<InferSelectModel<T>[]> {
         const allCols = Object.keys(this._table._.columns) as (keyof T['_']['columns'])[]
-        return this.returning(...allCols).execute() as any
+        return this.returning(...allCols).execute() as Promise<InferSelectModel<T>[]>
     }
 
     async returningFirst(): Promise<InferSelectModel<T> | undefined> {
@@ -149,16 +211,7 @@ export class UpdateQueryBuilder<T extends AnyTable> {
     }
 
     toSQL(): { sql: string; params: any[] } {
-        const setMap = this.buildSetClause()
-        let builder = this._builder.set(setMap)
-
-        if (this._returningColumns.length > 0) {
-            builder = builder.returning(
-                this._returningColumns.map((k) => this._table._.columns[k as string]._.name)
-            )
-        }
-
-        const compiled = builder.compile()
-        return { sql: compiled.sql, params: [...compiled.parameters] }
+        const compiled = this.buildQuery().compile()
+        return { sql: compiled.sql, params: displayParameters(compiled.parameters) }
     }
 }

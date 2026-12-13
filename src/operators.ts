@@ -1,6 +1,6 @@
 import { Expression, isExpression, sql, SqlBool } from 'kysely'
 import { AnySQLiteColumn } from './types'
-import { serializeValue } from './serialization'
+import { isColumn, serializeValue } from './serialization'
 
 export type Condition = Expression<SqlBool>
 
@@ -13,7 +13,8 @@ const ref = (column: AnySQLiteColumn, tableAlias?: string) => {
     return sql.ref(table ? `${table}.${column._.name}` : column._.name)
 }
 
-const val = (column: AnySQLiteColumn, value: unknown) => sql.val(serializeValue(value, column))
+/** Bound parameter, or a column reference when the value is a column (`eq(posts.userId, users.id)`). */
+const val = (column: AnySQLiteColumn, value: unknown) => (isColumn(value) ? ref(value) : sql.val(serializeValue(value, column)))
 
 export const asc = (column: AnySQLiteColumn, tableAlias?: string): Expression<any> =>
     sql`${ref(column, tableAlias)} ASC`

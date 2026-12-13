@@ -10,8 +10,10 @@ export * from "./relational-types";
 export * from "./relations-v2";
 export * from "./errors";
 export * from "./dialect";
-// Re-export Kysely's sql tag for advanced usage, and Expression as a type
-export { sql } from "kysely";
+// Kysely's sql tag plus sql.placeholder(), and Expression as a type
+export { sql } from "./sql";
 export type { Expression } from "kysely";
+export * from "./placeholder";
+export * from "./views";
 export * from "./filters";
 export * from "./relational-query";

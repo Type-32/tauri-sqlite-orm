@@ -1,19 +1,29 @@
-import { Kysely } from 'kysely'
-import { AnyTable, InferSelectModel } from '../types'
+import { Expression, Kysely, QueryCreator, QueryResult } from 'kysely'
+import { AnySQLiteColumn, AnyTable, InferSelectModel } from '../types'
 import { MissingWhereClauseError } from '../errors'
 import { Condition } from '../operators'
-import { deserializeValue } from '../serialization'
+import { deserializeValue, displayParameters } from '../serialization'
+import type { Placeholder } from '../placeholder'
+import { applyFilters, orderByExpression } from './update'
+import { runCompiled, type PlaceholderValues, type PreparedQuery } from './query-base'
+
+type DeleteResult<T extends AnyTable> = (InferSelectModel<T> & Record<string, any>)[]
 
 export class DeleteQueryBuilder<T extends AnyTable> {
-    private _builder: any
     private _table: T
     private _returningColumns: (keyof T['_']['columns'])[] = []
-    private _hasWhereClause = false
+    private _conditions: Condition[] = []
     private _allowGlobal = false
+    private _orderBy: Expression<unknown>[] = []
+    private _limit?: number | Placeholder
 
-    constructor(private readonly kysely: Kysely<any>, table: T) {
+    constructor(
+        private readonly kysely: Kysely<any>,
+        table: T,
+        /** Builds the query; differs from `kysely` (which runs it) when CTEs are attached via `$with()`. */
+        private readonly creator: QueryCreator<any> = kysely
+    ) {
         this._table = table
-        this._builder = kysely.deleteFrom(table._.name)
     }
 
     private mapReturningRows(rows: any[]): InferSelectModel<T>[] {
@@ -35,8 +45,17 @@ export class DeleteQueryBuilder<T extends AnyTable> {
     }
 
     where(condition: Condition): this {
-        this._hasWhereClause = true
-        this._builder = this._builder.where(condition)
+        this._conditions.push(condition)
+        return this
+    }
+
+    orderBy(column: AnySQLiteColumn | Expression<unknown>, direction?: 'asc' | 'desc'): this {
+        this._orderBy.push(orderByExpression(this._table, column, direction))
+        return this
+    }
+
+    limit(count: number | Placeholder): this {
+        this._limit = count
         return this
     }
 
@@ -50,31 +69,47 @@ export class DeleteQueryBuilder<T extends AnyTable> {
         return this
     }
 
+    /** Drizzle compatibility: builders are already reusable for conditional chaining. */
+    $dynamic(): this {
+        return this
+    }
+
     /** @internal Throws unless `.where()` or `.allowGlobalOperation()` was called; shared by execute() and orm.batch(). */
     assertWhereClause(): void {
-        if (!this._hasWhereClause && !this._allowGlobal) {
+        if (this._conditions.length === 0 && !this._allowGlobal) {
             throw new MissingWhereClauseError('DELETE', this._table._.name)
         }
     }
 
-    async execute(): Promise<T extends AnyTable ? (InferSelectModel<T> & Record<string, any>)[] : never> {
-        this.assertWhereClause()
-
+    private buildQuery() {
+        let builder: any = this.creator.deleteFrom(this._table._.name)
+        builder = applyFilters(builder, this.creator, this._table, this._conditions, this._orderBy, this._limit)
         if (this._returningColumns.length > 0) {
-            const cols = this._returningColumns.map(
-                (k) => this._table._.columns[k as string]._.name
-            )
-            const rows = await this._builder.returning(cols).execute()
-            return this.mapReturningRows(rows) as any
+            builder = builder.returning(this._returningColumns.map((k) => this._table._.columns[k as string]._.name))
         }
+        return builder
+    }
 
-        const result = await this._builder.executeTakeFirst()
-        return [{ rowsAffected: Number(result?.numDeletedRows ?? 0) }] as any
+    private mapResult(result: QueryResult<any>): DeleteResult<T> {
+        if (this._returningColumns.length > 0) return this.mapReturningRows(result.rows) as DeleteResult<T>
+        return [{ rowsAffected: Number(result.numAffectedRows ?? 0) }] as unknown as DeleteResult<T>
+    }
+
+    async execute(): Promise<DeleteResult<T>> {
+        this.assertWhereClause()
+        return this.mapResult(await runCompiled(this.kysely, this.buildQuery().compile()))
+    }
+
+    /** Compile once; each execute binds `sql.placeholder()` values. */
+    prepare(): PreparedQuery<DeleteResult<T>> {
+        this.assertWhereClause()
+        const compiled = this.buildQuery().compile()
+        return { execute: async (values?: PlaceholderValues) => this.mapResult(await runCompiled(this.kysely, compiled, values)) }
     }
 
     async returningAll(): Promise<InferSelectModel<T>[]> {
         const allCols = Object.keys(this._table._.columns) as (keyof T['_']['columns'])[]
-        return this.returning(...allCols).execute() as any
+        return this.returning(...allCols).execute() as Promise<InferSelectModel<T>[]>
     }
 
     async returningFirst(): Promise<InferSelectModel<T> | undefined> {
@@ -83,13 +118,7 @@ export class DeleteQueryBuilder<T extends AnyTable> {
     }
 
     toSQL(): { sql: string; params: any[] } {
-        let builder = this._builder
-        if (this._returningColumns.length > 0) {
-            builder = builder.returning(
-                this._returningColumns.map((k) => this._table._.columns[k as string]._.name)
-            )
-        }
-        const compiled = builder.compile()
-        return { sql: compiled.sql, params: [...compiled.parameters] }
+        const compiled = this.buildQuery().compile()
+        return { sql: compiled.sql, params: displayParameters(compiled.parameters) }
     }
 }
