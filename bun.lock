@@ -5,14 +5,17 @@
     "": {
       "name": "@type32/tauri-sqlite-orm",
       "dependencies": {
-        "@tauri-apps/plugin-sql": "^2.7.0",
         "kysely": "^0.29.9",
       },
       "devDependencies": {
+        "@tauri-apps/plugin-sql": "^2.7.0",
         "@types/bun": "^1.4.5",
         "@types/node": "^26.6.12",
         "tsdown": "0.23.10",
         "typescript": "6.0.3",
+      },
+      "peerDependencies": {
+        "@tauri-apps/plugin-sql": "^2.0.0",
       },
     },
   },

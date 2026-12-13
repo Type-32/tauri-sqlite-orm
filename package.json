@@ -25,9 +25,10 @@
         "dev": "tsdown src/index.ts --format esm,cjs --dts --watch",
         "test": "bun test",
         "typecheck": "tsc --noEmit && tsc -p tests",
-        "release:minor": "bun run build && npm version minor --no-git-checks && bun publish",
-        "release:prerelease": "bun run build && npm version prerelease && bun publish",
-        "release:patch": "bun run build && npm version patch && bun publish",
+        "release:major": "bun run typecheck && bun test && bun run build && npm version major && bun publish",
+        "release:minor": "bun run typecheck && bun test && bun run build && npm version minor --no-git-checks && bun publish",
+        "release:prerelease": "bun run typecheck && bun test && bun run build && npm version prerelease && bun publish",
+        "release:patch": "bun run typecheck && bun test && bun run build && npm version patch && bun publish",
         "update-deps": "bun update --latest && bun add -d --exact typescript@6.0.3 && bun pm trust --all"
     },
     "keywords": [
@@ -39,13 +40,16 @@
     "author": "Type-32",
     "license": "MIT",
     "devDependencies": {
+        "@tauri-apps/plugin-sql": "^2.7.0",
         "@types/bun": "^1.4.5",
         "@types/node": "^26.6.12",
         "tsdown": "0.23.10",
         "typescript": "6.0.3"
     },
+    "peerDependencies": {
+        "@tauri-apps/plugin-sql": "^2.0.0"
+    },
     "dependencies": {
-        "@tauri-apps/plugin-sql": "^2.7.0",
         "kysely": "^0.29.9"
     }
 }

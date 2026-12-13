@@ -1,3 +1,10 @@
+# Local SQLite files and scratch type checks
+debug.db*
+type-test-visual.ts
+
+# IDE
+.idea/
+
 # Logs
 .DS_Store
 logs
