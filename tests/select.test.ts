@@ -175,6 +175,114 @@ describe('db.select()', () => {
     })
 })
 
+describe('join and nullability edge cases', () => {
+    const ownerOf = eq(pets.ownerId, owners.id)
+
+    test('fullJoin: either side may be missing', async () => {
+        const rows = await orm.select({ pet: pets.name, owner: owners.name }).from(pets).fullJoin(owners, ownerOf).execute()
+        const _: Equal<(typeof rows)[number], { pet: string | null; owner: string | null }> = true
+        expect(rows).toHaveLength(5)
+        expect(rows).toContainEqual({ pet: 'Stray', owner: null })
+        expect(rows).toContainEqual({ pet: null, owner: 'Cid' })
+    })
+
+    test('crossJoin: every pair, nothing nullable', async () => {
+        const rows = await orm.select({ o: owners.id, p: pets.id }).from(owners).crossJoin(pets).execute()
+        const _: Equal<(typeof rows)[number], { o: number; p: number }> = true
+        expect(rows).toHaveLength(12)
+    })
+
+    test('a table as a selection field is nested, and null when its outer-joined row is missing', async () => {
+        const rows = await orm.select({ pet: pets, owner: owners }).from(pets).leftJoin(owners, ownerOf).orderBy(pets.id).execute()
+        const _: Equal<(typeof rows)[number], { pet: typeof pets.$inferSelect; owner: typeof owners.$inferSelect | null }> = true
+        expect(rows[0].owner).toEqual({ id: 1, name: 'Ann', bossId: null, joinedAt: t0 })
+        expect(rows[3]).toEqual({ pet: { id: 4, ownerId: null, name: 'Stray', legs: 3 }, owner: null })
+    })
+
+    test('a joined row whose nullable columns are NULL stays an object', async () => {
+        const [row] = await orm
+            .select({ pet: pets.name, owner: { id: owners.id, bossId: owners.bossId } })
+            .from(pets)
+            .leftJoin(owners, ownerOf)
+            .where(eq(pets.name, 'Rex'))
+            .execute()
+        expect(row).toEqual({ pet: 'Rex', owner: { id: 1, bossId: null } })
+    })
+
+    test('a group holding an expression is never nulled; its outer-joined columns are', async () => {
+        const rows = await orm
+            .select({ pet: pets.name, extra: { owner: owners.name, one: sql<number>`1` } })
+            .from(pets)
+            .leftJoin(owners, ownerOf)
+            .where(eq(pets.name, 'Stray'))
+            .execute()
+        const _: Equal<(typeof rows)[number], { pet: string; extra: { owner: string | null; one: number } }> = true
+        expect(rows).toEqual([{ pet: 'Stray', extra: { owner: null, one: 1 } }])
+    })
+
+    test('type errors for misuse (compile-time only)', () => {
+        // Never called: only the type errors matter
+        const misuse = async () => {
+            const [row] = await orm.select().from(pets).leftJoin(owners, ownerOf).execute()
+            // @ts-expect-error owners may be null after a leftJoin
+            row.owners.name
+            // @ts-expect-error pets rows have no `owner` key
+            row.pets.owner
+        }
+        // @ts-expect-error a selection field must be a column, table, expression or object
+        const bad = () => orm.select({ n: 42 })
+        expect([typeof misuse, typeof bad]).toEqual(['function', 'function'])
+    })
+})
+
+describe('query helpers on edge inputs', () => {
+    test('multiple where() calls are ANDed', async () => {
+        const rows = await orm.select({ n: pets.name }).from(pets).where(gt(pets.legs, 2)).where(eq(pets.ownerId, 1)).execute()
+        expect(rows).toEqual([{ n: 'Rex' }])
+    })
+
+    test('count() of a grouped query counts groups; exists() is true for a match', async () => {
+        expect(await orm.select({ o: pets.ownerId, n: count() }).from(pets).groupBy(pets.ownerId).count()).toBe(3)
+        expect(await orm.select().from(pets).where(eq(pets.name, 'Rex')).exists()).toBe(true)
+    })
+
+    test('aggregates over no rows give null, not a converted value', async () => {
+        const rows = await orm.select({ latest: max(owners.joinedAt), total: sum(owners.id) }).from(owners).where(eq(owners.id, 999)).execute()
+        expect(rows).toEqual([{ latest: null, total: null }])
+    })
+
+    test('paginate clamps page < 1 and pageSize < 1', async () => {
+        const page = await orm.select().from(pets).orderBy(pets.id).paginate(0, 0)
+        expect({ page: page.page, pageSize: page.pageSize, n: page.data.length, prev: page.hasPrevPage }).toEqual({ page: 1, pageSize: 10, n: 4, prev: false })
+    })
+})
+
+describe('invalid queries are rejected', () => {
+    test('a view field must be a column', () => {
+        expect(() => sqliteView('bad_view').as((qb) => qb.select({ n: sql<number>`1` }).from(pets))).toThrow('must be a column')
+    })
+
+    test('views, CTEs and INSERT … SELECT need a flat selection', async () => {
+        expect(() => sqliteView('nested_view').as((qb) => qb.select({ p: { id: pets.id } }).from(pets))).toThrow(QueryBuilderError)
+        expect(() => orm.$with('nested').as(orm.select().from(pets).leftJoin(owners, eq(pets.ownerId, owners.id)))).toThrow(QueryBuilderError)
+        await expect(orm.insert(pets).select(orm.select({ x: { name: owners.name } }).from(owners)).execute()).rejects.toThrow(QueryBuilderError)
+    })
+
+    test('a CTE cannot select two columns with the same name', () => {
+        const both = orm.select({ petId: pets.id, ownerId: owners.id }).from(pets).innerJoin(owners, eq(pets.ownerId, owners.id))
+        expect(() => orm.$with('dupes').as(both)).toThrow('two columns named "id"')
+    })
+
+    test('a prepared query without a placeholder value rejects', async () => {
+        const byName = orm.select().from(pets).where(eq(pets.name, sql.placeholder('name'))).prepare()
+        await expect(byName.execute({})).rejects.toThrow('No value for placeholder "name"')
+    })
+
+    test('database errors propagate', async () => {
+        await expect(orm.select({ x: sql`no_such_function()` }).from(pets).execute()).rejects.toThrow('no_such_function')
+    })
+})
+
 describe('removed 1.0 APIs fail loudly', () => {
     test('select(table)', () => {
         // @ts-expect-error select(table) was removed
