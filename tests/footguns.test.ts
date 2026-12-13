@@ -165,9 +165,9 @@ describe('selection and join mistakes', () => {
         expect(await orm.query.order.findFirst({ where: { group: 'g' }, columns: { select: true } })).toEqual({ select: 't' })
     })
 
-    test('column names containing a dot work through every builder and orm.query', async () => {
-        const shelves = sqliteTable('shelves', { id: integer('shelf.id').primaryKey(), label: text('shelf.label').notNull() })
-        const books = sqliteTable('books', {
+    test('table and column names containing a dot work through every builder and orm.query', async () => {
+        const shelves = sqliteTable('lib.shelves', { id: integer('shelf.id').primaryKey(), label: text('shelf.label').notNull() })
+        const books = sqliteTable('lib.books', {
             id: integer().primaryKey(),
             shelfId: integer('shelf.id').references(() => shelves.id),
             title: text('book.title').notNull().unique(),
@@ -184,15 +184,27 @@ describe('selection and join mistakes', () => {
         expect(await o.select({ title: books.title, label: shelves.label }).from(books).leftJoin(shelves, eq(books.shelfId, shelves.id)).orderBy(books.title, 'desc'))
             .toEqual([{ title: 'z', label: 'A' }, { title: 'x', label: null }])
         expect(await o.select().from(books).where(eq(books.title, 'z')).pluck(books.shelfId)).toEqual([1])
+        const other = alias(books, 'other.books')
+        expect(await o.select({ a: books.title, b: other.title }).from(books).innerJoin(other, eq(books.id, other.id)).orderBy(books.title)).toEqual([
+            { a: 'x', b: 'x' },
+            { a: 'z', b: 'z' },
+        ])
+        await o.update(books).set({ shelfId: shelves.id }).from(shelves).where(eq(books.title, 'x'))
+        expect(await o.$count(books, { shelfId: 1 })).toBe(2)
+        await o.update(books).set({ title: 'w' }).where(eq(books.title, 'x')).orderBy(books.id).limit(1)
 
         const shelf = await o.query.shelves.findFirst({ where: { label: 'A' }, with: { books: { where: { title: { ne: 'x' } }, orderBy: { title: 'asc' } } } })
-        expect(shelf).toEqual({ id: 1, label: 'A', books: [{ id: 2, shelfId: 1, title: 'z' }] })
-        expect(await o.query.books.findMany({ where: { shelf: { label: 'A' } }, columns: { title: true }, orderBy: { title: 'desc' } })).toEqual([{ title: 'z' }])
+        expect(shelf).toEqual({ id: 1, label: 'A', books: [{ id: 1, shelfId: 1, title: 'w' }, { id: 2, shelfId: 1, title: 'z' }] })
+        expect(await o.query.books.findMany({ where: { shelf: { label: 'A' } }, columns: { title: true }, orderBy: { title: 'desc' } })).toEqual([{ title: 'z' }, { title: 'w' }])
+        expect(await o.query.books.findFirst({ where: { title: 'w' }, columns: { title: true }, with: { shelf: { columns: { label: true } } } })).toEqual({ title: 'w', shelf: { label: 'A' } })
         // A CTE names its columns by DB name; ordering a union by one must keep "book.title" one identifier
         const titles = o.$with('titles').as(o.select({ title: books.title }).from(books).union(o.select({ title: shelves.label }).from(shelves)).orderBy(books.title))
         expect(await titles.select({ n: sql<number>`(SELECT count(*) FROM titles)` }).from(shelves)).toEqual([{ n: 3 }])
 
+        expect((await o.delete(books).where(eq(books.shelfId, 1)).orderBy(books.id).limit(1).returning('title')).map((b) => b.title)).toEqual(['w'])
         expect((await o.delete(books).where(eq(books.shelfId, 1)).returning('title')).map((b) => b.title)).toEqual(['z'])
+        // migrate() again: schema diffing reads the dotted tables back without changes
+        await o.migrate()
     })
 
     test('snake_case relation names load, including names that used to collide as join aliases', async () => {

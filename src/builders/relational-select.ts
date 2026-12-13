@@ -373,7 +373,9 @@ export class RelationalSelect<TTable extends AnyTable> {
                     continue
                 }
 
-                const dotIndex = normKey.indexOf('.')
+                // The root table's name may contain a dot; relation aliases (`__rel0`) never do
+                const rootPrefix = `${this._table._.name}.`
+                const dotIndex = normKey.startsWith(rootPrefix) ? rootPrefix.length - 1 : normKey.indexOf('.')
                 const tableAlias = normKey.slice(0, dotIndex)
                 const columnName = normKey.slice(dotIndex + 1)
 

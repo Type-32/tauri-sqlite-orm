@@ -1,4 +1,4 @@
-import { SqliteQueryCompiler, type ValueNode } from 'kysely'
+import { IdentifierNode, SqliteQueryCompiler, type SchemableIdentifierNode, type ValueNode } from 'kysely'
 import { columnRef, isColumn } from './serialization'
 
 /**
@@ -9,6 +9,15 @@ import { columnRef, isColumn } from './serialization'
 export class TauriQueryCompiler extends SqliteQueryCompiler {
     protected override getCurrentParameterPlaceholder(): string {
         return '$' + (this as any).numParameters
+    }
+
+    /**
+     * Kysely reads a table name `a.b` as schema `a`, table `b`. Tables here have no schema (sqliteTable() can't name
+     * one), so a dot is part of the table's name: compile `"a.b"`.
+     */
+    protected override visitSchemableIdentifier(node: SchemableIdentifierNode): void {
+        if (node.schema) this.visitNode(IdentifierNode.create(`${node.schema.name}.${node.identifier.name}`))
+        else super.visitSchemableIdentifier(node)
     }
 
     /** A column inside a `sql` template (sql`upper(${users.name})`) is a column reference, not a bound value. */
